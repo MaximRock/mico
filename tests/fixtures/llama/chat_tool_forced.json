@@ -1,0 +1,50 @@
+{
+  "status": 200,
+  "elapsed_seconds": 1.53,
+  "response": {
+    "choices": [
+      {
+        "finish_reason": "tool_calls",
+        "index": 0,
+        "message": {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "type": "function",
+              "function": {
+                "name": "probe_read",
+                "arguments": "{\"path\":\"/etc/hostname\"}"
+              },
+              "id": "tqq8nPgKzRR8XH4gcT3fQMx8Ei8K11hf"
+            }
+          ]
+        }
+      }
+    ],
+    "created": 1794852033,
+    "model": "/home/max/models/qwen3.5-9b/Qwen3.5-9B-Q4_K_M.gguf",
+    "system_fingerprint": "b11960-8642541",
+    "object": "chat.completion",
+    "usage": {
+      "completion_tokens": 28,
+      "prompt_tokens": 296,
+      "total_tokens": 324,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      }
+    },
+    "id": "chatcmpl-jXVsnyaa9tkCCsWFgpFfq04UU0eP8d8F",
+    "timings": {
+      "cache_n": 0,
+      "prompt_n": 296,
+      "prompt_ms": 658.302,
+      "prompt_per_token_ms": 2.2239932432432434,
+      "prompt_per_second": 449.64165383061265,
+      "predicted_n": 28,
+      "predicted_ms": 807.649,
+      "predicted_per_token_ms": 29.912925925925926,
+      "predicted_per_second": 33.430363932847065
+    }
+  }
+}

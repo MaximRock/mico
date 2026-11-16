@@ -1,0 +1,40 @@
+{
+  "status": 200,
+  "elapsed_seconds": 0.84,
+  "response": {
+    "choices": [
+      {
+        "finish_reason": "stop",
+        "index": 0,
+        "message": {
+          "role": "assistant",
+          "content": "The file /etc/hostname contained the string \"mico-probe-host\"."
+        }
+      }
+    ],
+    "created": 1794852048,
+    "model": "/home/max/models/qwen3.5-9b/Qwen3.5-9B-Q4_K_M.gguf",
+    "system_fingerprint": "b11960-8642541",
+    "object": "chat.completion",
+    "usage": {
+      "completion_tokens": 16,
+      "prompt_tokens": 102,
+      "total_tokens": 118,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      }
+    },
+    "id": "chatcmpl-xjjbj60DJVqWGdNsqJYJgZCqvpxYkcWN",
+    "timings": {
+      "cache_n": 0,
+      "prompt_n": 102,
+      "prompt_ms": 338.707,
+      "prompt_per_token_ms": 3.320656862745098,
+      "prompt_per_second": 301.1452376242593,
+      "predicted_n": 16,
+      "predicted_ms": 449.24,
+      "predicted_per_token_ms": 29.949333333333335,
+      "predicted_per_second": 33.38972486866708
+    }
+  }
+}

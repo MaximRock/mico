@@ -16,7 +16,12 @@
       devShells.${system}.default = pkgs.mkShell {
         packages = [
           (pkgs.python3.withPackages (ps: [ ps.requests ]))
+          pkgs.ripgrep
         ];
+
+        shellHook = ''
+          export PYTHONPATH="$PWD/src''${PYTHONPATH:+:$PYTHONPATH}"
+        '';
       };
     };
 }

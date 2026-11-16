@@ -1,0 +1,41 @@
+{
+  "status": 200,
+  "elapsed_seconds": 8.35,
+  "response": {
+    "choices": [
+      {
+        "finish_reason": "stop",
+        "index": 0,
+        "message": {
+          "role": "assistant",
+          "content": "391",
+          "reasoning_content": "Thinking Process:\n\n1.  **Analyze the Request:** The user is asking for the product of 17 and 23 (\"17 * 23\"). The constraint is to answer with *only* the number.\n\n2.  **Perform the Calculation:**\n    *   $17 \\times 23$\n    *   Break it down: $17 \\times (20 + 3)$\n    *   $17 \\times 20 = 340$\n    *   $17 \\times 3 = 51$\n    *   $340 + 51 = 391$\n    *   Alternatively:\n        *   $10 \\times 23 = 230$\n        *   $7 \\times 23 = 161$\n        *   $230 + 161 = 391$\n\n3.  **Format the Output:** The user requested \"only the number\". So, I should not include any text like \"The answer is\" or explanations.\n\n4.  **Final Check:** Does \"391\" meet the criteria? Yes.\n\n5.  **Construct Final Response:** 391.cw"
+        }
+      }
+    ],
+    "created": 1794852047,
+    "model": "/home/max/models/qwen3.5-9b/Qwen3.5-9B-Q4_K_M.gguf",
+    "system_fingerprint": "b11960-8642541",
+    "object": "chat.completion",
+    "usage": {
+      "completion_tokens": 278,
+      "prompt_tokens": 26,
+      "total_tokens": 304,
+      "prompt_tokens_details": {
+        "cached_tokens": 24
+      }
+    },
+    "id": "chatcmpl-W5yF23pLtvlkBlNq297sK8IOfKOtfLqu",
+    "timings": {
+      "cache_n": 24,
+      "prompt_n": 2,
+      "prompt_ms": 61.077,
+      "prompt_per_token_ms": 30.5385,
+      "prompt_per_second": 32.74555069829887,
+      "predicted_n": 278,
+      "predicted_ms": 8283.219,
+      "predicted_per_token_ms": 29.903317689530684,
+      "predicted_per_second": 33.44110544463451
+    }
+  }
+}
