@@ -1,0 +1,94 @@
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from mico.config import ConfigError, default_profiles, load_config, select_profile
+
+
+class TestConfig(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.path = Path(self.temp.name) / "config.json"
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def write(self, data: dict) -> None:
+        self.path.write_text(json.dumps(data), encoding="utf-8")
+
+    def test_defaults(self):
+        profiles = default_profiles()
+        self.assertEqual(
+            set(profiles),
+            {"qwen35-9b", "qwen3-coder-30b", "qwen36-35b"},
+        )
+        self.assertEqual(profiles["qwen35-9b"].context, 16384)
+        self.assertFalse(profiles["qwen35-9b"].template_kwargs["enable_thinking"])
+
+    def test_merge_custom_profile(self):
+        self.write(
+            {
+                "default_profile": "custom",
+                "profiles": {
+                    "custom": {
+                        "context": 12345,
+                        "input_budget": 8000,
+                        "template_kwargs": {"extra": 1},
+                    }
+                },
+            }
+        )
+        config = load_config(self.path)
+        self.assertEqual(config.default_profile, "custom")
+        profile = select_profile(config)
+        self.assertEqual(profile.context, 12345)
+        self.assertEqual(profile.input_budget, 8000)
+        self.assertTrue(profile.template_kwargs["enable_thinking"] is False)
+        self.assertEqual(profile.template_kwargs["extra"], 1)
+
+    def test_unknown_top_level_field(self):
+        self.write({"unknown": 1})
+        with self.assertRaisesRegex(ConfigError, "неизвестные поля"):
+            load_config(self.path)
+
+    def test_unknown_profile_field(self):
+        self.write({"profiles": {"test": {"foo": 1}}})
+        with self.assertRaisesRegex(ConfigError, "неизвестные поля"):
+            load_config(self.path)
+
+    def test_missing_explicit_config(self):
+        with self.assertRaisesRegex(ConfigError, "Конфиг не найден"):
+            load_config(self.path)
+
+    def test_env_then_cli_precedence(self):
+        self.write({})
+        config = load_config(self.path)
+        environment = {
+            "MICO_PROFILE": "qwen35-9b",
+            "MICO_BASE_URL": "http://env:1/v1",
+            "MICO_MODEL": "env-model",
+        }
+        with patch.dict(os.environ, environment, clear=False):
+            profile = select_profile(config)
+            self.assertEqual(profile.base_url, "http://env:1/v1")
+            self.assertEqual(profile.model, "env-model")
+            profile = select_profile(
+                config, base_url="http://cli:2/v1", model="cli-model"
+            )
+            self.assertEqual(profile.base_url, "http://cli:2/v1")
+            self.assertEqual(profile.model, "cli-model")
+
+    def test_unknown_profile_name(self):
+        self.write({})
+        config = load_config(self.path)
+        with self.assertRaisesRegex(ConfigError, "Неизвестный профиль"):
+            select_profile(config, name="nope")
+
+
+if __name__ == "__main__":
+    unittest.main()

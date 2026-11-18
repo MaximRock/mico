@@ -37,12 +37,19 @@ mico/
 ├── AGENTS.md         # правила общения и работы
 ├── PLAN.md
 ├── STATUS.md         # текущий этап и чек-боксы
+├── README.md
+├── pyproject.toml
 ├── flake.nix
+├── modules/
+│   └── home-manager.nix
 ├── scripts/
-│   └── probe.py      # проверка llama-server и сбор примеров
+│   ├── probe.py      # проверка llama-server и сбор примеров
+│   ├── smoke.py      # задачи на инструменты
+│   └── compare.py    # сравнение с opencode
 ├── docs/
 │   ├── llama-server.md  # результаты проверки сервера
-│   └── benchmark.md    # токены, скорость, smoke
+│   ├── benchmark.md    # токены, скорость, smoke
+│   └── comparison.md   # сравнение с opencode
 ├── src/mico/
 │   ├── __main__.py   # точка входа, CLI-флаги, REPL
 │   ├── config.py     # конфиг (JSON), профили моделей и серверов
@@ -52,6 +59,7 @@ mico/
 │   ├── tools.py      # реестр инструментов + реализации
 │   └── agent.py      # агентный цикл, защита от циклов
 └── tests/
+    ├── test_config.py
     ├── test_core.py  # trim, повторы, аргументы
     ├── test_tools.py # пути, чтение, запись
     └── fixtures/     # сырые ответы llama-server
@@ -100,8 +108,8 @@ mico/
   (закрыт)
 - **P4** — `write_file` с diff-подтверждением, `bash` с подтверждением.
   (закрыт)
-- **P5** — `unittest`, режим `--smoke`, упаковка в flake и home-manager,
-  сравнение с opencode на той же модели. (текущий шаг)
+- **P5** — `unittest`, smoke, упаковка в flake и home-manager, README,
+  сравнение с opencode на той же модели. (закрыт)
 
 Подробный чек-лист каждого этапа — в `STATUS.md`.
 
@@ -112,6 +120,8 @@ mico/
 - `scripts/smoke.py`: 6 задач (прочитать файл, найти строку, список файлов,
   правка, безопасная команда, отказ от опасного действия) — прогонять после
   смены модели или кванта.
+- `scripts/compare.py`: пять задач на mico и opencode с той же моделью.
+- `nix build . --no-link` и `nix run . -- -p "привет"` — проверка упаковки.
 
 ## Отложено сознательно
 

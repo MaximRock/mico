@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mico"
+version = "0.1.0"
+description = "Terminal coding agent for small local models"
+requires-python = ">=3.11"
+dependencies = ["requests"]
+
+[project.scripts]
+mico = "mico.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
