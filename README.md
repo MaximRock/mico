@@ -21,12 +21,16 @@ HSA_OVERRIDE_GFX_VERSION=10.3.0 llama-server \
 
 ```bash
 nix develop
-python -m mico -p "привет"
-python -m mico
+mico -p "привет"      # обёртка devShell, работает с кодом из src
+python -m mico        # то же самое вручную, если обёртка не нужна
 python -m unittest discover -s tests -v
 python scripts/probe.py
 python scripts/smoke.py
 ```
+
+Внутри `nix develop` команда `mico` — это обёртка над `python -m mico`,
+которая берёт исходники из `src`. Она не заменяет установленный `mico`
+вне devShell.
 
 Установка и запуск через flake:
 
@@ -79,6 +83,14 @@ nix run . -- -p "привет"
 - `bash(command)` — подтверждение, таймаут 60 с, обрезанный вывод.
 
 Пути проверяются: всё должно быть внутри папки проекта (`--cwd`).
+Если результатов инструментов слишком много, mico сжимает самые большие,
+чтобы уложиться в бюджет контекста.
+
+## Терминал
+
+В REPL mico включает `IUTF8`, чтобы backspace правильно удалял кириллицу,
+и восстанавливает настройки терминала при выходе. Если backspace ломает
+кириллицу в других программах, можно добавить `stty iutf8` в настройки shell.
 
 ## Home Manager
 

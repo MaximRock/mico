@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import argparse
+import atexit
 import sys
+import termios
 from pathlib import Path
 from typing import Callable
 
@@ -87,6 +89,40 @@ def _confirm_fixed(allowed: bool) -> Callable[[str], bool]:
         return allowed
 
     return confirm
+
+
+def _enable_utf8_input() -> list | None:
+    try:
+        if not sys.stdin.isatty():
+            return None
+        fd = sys.stdin.fileno()
+        attrs = termios.tcgetattr(fd)
+        flag = getattr(termios, "IUTF8", 0)
+        if not flag or attrs[0] & flag:
+            return None
+        updated = list(attrs)
+        updated[0] |= flag
+        termios.tcsetattr(fd, termios.TCSANOW, updated)
+        return attrs
+    except (AttributeError, OSError, ValueError, termios.error):
+        return None
+
+
+def _restore_terminal(attrs: list | None) -> None:
+    if attrs is None:
+        return
+    try:
+        termios.tcsetattr(sys.stdin.fileno(), termios.TCSANOW, attrs)
+    except (AttributeError, OSError, ValueError, termios.error):
+        pass
+
+
+def _read_line(prompt: str) -> str | None:
+    try:
+        return input(prompt)
+    except UnicodeDecodeError:
+        print("Ошибка кодировки ввода. Попробуй ещё раз.", file=sys.stderr)
+        return None
 
 
 def _new_messages(workspace: Path) -> list[dict]:
@@ -237,16 +273,21 @@ def _run_repl(
     context: ToolContext,
     registry: dict[str, Tool],
 ) -> int:
+    terminal = _enable_utf8_input()
+    if terminal is not None:
+        atexit.register(_restore_terminal, terminal)
     messages: list[dict] = _new_messages(workspace)
     session: Session | None = None
     last_usage: dict = {}
 
     while True:
         try:
-            text = input("mico> ")
+            text = _read_line("mico> ")
         except (EOFError, KeyboardInterrupt):
             print()
             return 0
+        if text is None:
+            continue
         text = text.strip()
         if not text:
             continue

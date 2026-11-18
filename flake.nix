@@ -12,6 +12,15 @@
       system = "x86_64-linux";
       pkgs = nixpkgs.legacyPackages.${system};
       lib = nixpkgs.lib;
+      python = pkgs.python3.withPackages (ps: [ ps.requests ]);
+      mico-dev = pkgs.writeShellScriptBin "mico" ''
+        root="''${MICO_ROOT:-$PWD}"
+        while [ "$root" != "/" ] && [ ! -f "$root/pyproject.toml" ]; do
+          root="$(dirname "$root")"
+        done
+        export PYTHONPATH="$root/src''${PYTHONPATH:+:$PYTHONPATH}"
+        exec ${python}/bin/python -m mico "$@"
+      '';
       mico = pkgs.python3Packages.buildPythonApplication {
         pname = "mico";
         version = "0.1.0";
@@ -47,8 +56,9 @@
       };
       devShells.${system}.default = pkgs.mkShell {
         packages = [
-          (pkgs.python3.withPackages (ps: [ ps.requests ]))
+          python
           pkgs.ripgrep
+          mico-dev
         ];
 
         shellHook = ''

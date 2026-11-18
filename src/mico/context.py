@@ -7,6 +7,7 @@ CHAT_OVERHEAD = 8
 MESSAGE_OVERHEAD = 4
 KEEP_RECENT = 6
 TOOL_RESULT_LIMIT = 6000
+MIN_TOOL_RESULT = 500
 
 
 def estimate_tokens(text: Any) -> int:
@@ -84,6 +85,32 @@ def _flatten(system: list[dict], groups: list[dict], start: int) -> list[dict]:
     return result
 
 
+def _shrink_tool_results(
+    messages: list[dict],
+    tools: list[dict] | None,
+    budget: int,
+) -> list[dict]:
+    result = list(messages)
+    while estimate_messages(result, tools) > budget:
+        largest_index = -1
+        largest_size = 0
+        for index, message in enumerate(result):
+            if message.get("role") != "tool":
+                continue
+            content = message.get("content")
+            if isinstance(content, str) and len(content) > largest_size:
+                largest_index = index
+                largest_size = len(content)
+        if largest_index < 0 or largest_size <= MIN_TOOL_RESULT:
+            break
+        limit = max(MIN_TOOL_RESULT, largest_size // 2)
+        result[largest_index] = {
+            **result[largest_index],
+            "content": truncate_output(result[largest_index]["content"], limit),
+        }
+    return result
+
+
 def trim(
     messages: list[dict],
     tools: list[dict] | None = None,
@@ -109,10 +136,11 @@ def trim(
     recent_group = len(groups)
     if keep_recent > 0:
         count = 0
+        recent_group = 0
         for group_index in range(len(groups) - 1, -1, -1):
             count += len(groups[group_index]["messages"])
+            recent_group = group_index
             if count >= keep_recent:
-                recent_group = group_index
                 break
 
     start = min(current_group, recent_group)
@@ -120,4 +148,6 @@ def trim(
     while estimate_messages(result, tools) > budget and start < current_group:
         start += 1
         result = _flatten(system, groups, start)
+    if estimate_messages(result, tools) > budget:
+        result = _shrink_tool_results(result, tools, budget)
     return result

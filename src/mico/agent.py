@@ -5,7 +5,14 @@ from dataclasses import dataclass
 from typing import Callable
 
 from .config import Profile
-from .context import TOOL_RESULT_LIMIT, estimate_messages, trim, truncate_output
+from .context import (
+    MESSAGE_OVERHEAD,
+    TOOL_RESULT_LIMIT,
+    estimate_messages,
+    estimate_tokens,
+    trim,
+    truncate_output,
+)
 from .llm import chat
 
 ChatFn = Callable[..., tuple[dict, dict]]
@@ -14,6 +21,12 @@ ToolRunner = Callable[[str, dict], str]
 MAX_TOOL_CALLS = 12
 MAX_INVALID_JSON = 3
 MUTATING_TOOLS = {"write_file", "bash"}
+FINAL_INSTRUCTION = (
+    "Лимит шагов или вызовов инструментов исчерпан. "
+    "Инструменты больше недоступны. "
+    "Не вызывай инструменты и не пиши <tool_call>. "
+    "Дай короткий финальный ответ по уже полученной информации."
+)
 
 
 class AgentError(Exception):
@@ -81,8 +94,18 @@ def _repeat_key(name: str, arguments: dict) -> str:
     )
 
 
-def _check_budget(profile: Profile, messages: list[dict], tools: list[dict] | None) -> list[dict]:
-    prepared = trim(messages, tools, profile.input_budget)
+def _check_budget(
+    profile: Profile,
+    messages: list[dict],
+    tools: list[dict] | None,
+    extra: dict | None = None,
+) -> list[dict]:
+    budget = profile.input_budget
+    if extra is not None:
+        budget -= estimate_tokens(extra.get("content")) + MESSAGE_OVERHEAD
+    prepared = trim(messages, tools, max(1, budget))
+    if extra is not None:
+        prepared = [*prepared, extra]
     estimated = estimate_messages(prepared, tools)
     if estimated > profile.input_budget:
         raise ContextError(
@@ -188,7 +211,8 @@ def run_agent(
             break
 
     forced_reason = forced_reason or "max_steps"
-    prepared = _check_budget(profile, messages, None)
+    final_message = {"role": "user", "content": FINAL_INSTRUCTION}
+    prepared = _check_budget(profile, messages, None, extra=final_message)
     message, response_usage = chat_fn(profile, prepared, None)
     _add_usage(usage, response_usage)
     messages.append(message)

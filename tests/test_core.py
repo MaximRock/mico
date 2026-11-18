@@ -106,7 +106,7 @@ class TestContext(unittest.TestCase):
         }
         tool_result = {"role": "tool", "tool_call_id": "c1", "content": "результат"}
         messages = [system, old_user, old_answer, current, tool_call, tool_result]
-        result = trim(messages, budget=1000)
+        result = trim(messages, budget=1000, keep_recent=3)
         self.assertIn(system, result)
         self.assertNotIn(old_user, result)
         self.assertNotIn(old_answer, result)
@@ -128,6 +128,115 @@ class TestContext(unittest.TestCase):
         self.assertLessEqual(estimate_messages(result), budget)
         self.assertIn(system, result)
         self.assertIn(current, result)
+
+    def test_trim_compresses_tool_results(self):
+        system = {"role": "system", "content": "SYS"}
+        current = {"role": "user", "content": "суммируй"}
+        tool_call = {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "c1",
+                    "function": {"name": "read_file", "arguments": "{}"},
+                }
+            ],
+        }
+        first = {
+            "role": "tool",
+            "tool_call_id": "c1",
+            "name": "read_file",
+            "content": "A" * 6000,
+        }
+        second = {
+            "role": "tool",
+            "tool_call_id": "c1",
+            "name": "read_file",
+            "content": "B" * 6000,
+        }
+        messages = [system, current, tool_call, first, second]
+        budget = estimate_messages([system, current, tool_call], TOOLS) + 1000
+        result = trim(messages, TOOLS, budget=budget)
+        self.assertLessEqual(estimate_messages(result, TOOLS), budget)
+        tool_messages = [m for m in result if m.get("role") == "tool"]
+        self.assertEqual(len(tool_messages), 2)
+        for message in tool_messages:
+            self.assertLess(len(message["content"]), 6000)
+            self.assertIn("обрезано", message["content"])
+        self.assertEqual(first["content"], "A" * 6000)
+        self.assertEqual(second["content"], "B" * 6000)
+
+    def test_trim_does_not_replace_tool_message(self):
+        system = {"role": "system", "content": "SYS"}
+        current = {"role": "user", "content": "суммируй"}
+        tool_call = {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "c1",
+                    "function": {"name": "read_file", "arguments": "{}"},
+                }
+            ],
+        }
+        tool_result = {
+            "role": "tool",
+            "tool_call_id": "c1",
+            "name": "read_file",
+            "content": "X" * 12000,
+        }
+        messages = [system, current, tool_call, tool_result]
+        budget = estimate_messages([system, current, tool_call], TOOLS) + 100
+        result = trim(messages, TOOLS, budget=budget)
+        result_tool = [m for m in result if m.get("role") == "tool"][0]
+        self.assertIsNot(result_tool, tool_result)
+        self.assertEqual(tool_result["content"], "X" * 12000)
+        self.assertLess(len(result_tool["content"]), 12000)
+
+    def test_trim_keeps_short_history(self):
+        system = {"role": "system", "content": "SYS"}
+        first_user = {"role": "user", "content": "прочитай modules"}
+        first_answer = {"role": "assistant", "content": "там один файл"}
+        current = {"role": "user", "content": "да"}
+        messages = [system, first_user, first_answer, current]
+
+        result = trim(messages, budget=1000)
+
+        self.assertEqual(result, messages)
+
+    def test_trim_keeps_short_tool_history(self):
+        system = {"role": "system", "content": "SYS"}
+        first_user = {"role": "user", "content": "прочитай modules"}
+        tool_call = {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "c1",
+                    "function": {"name": "list_files", "arguments": "{}"},
+                }
+            ],
+        }
+        tool_result = {
+            "role": "tool",
+            "tool_call_id": "c1",
+            "name": "list_files",
+            "content": "modules/home-manager.nix",
+        }
+        first_answer = {"role": "assistant", "content": "Хочешь посмотреть файл?"}
+        current = {"role": "user", "content": "да"}
+        messages = [
+            system,
+            first_user,
+            tool_call,
+            tool_result,
+            first_answer,
+            current,
+        ]
+
+        result = trim(messages, budget=1000)
+
+        self.assertEqual(result, messages)
 
 
 class TestAgent(unittest.TestCase):
@@ -161,6 +270,30 @@ class TestAgent(unittest.TestCase):
         tool_messages = [m for m in messages if m.get("role") == "tool"]
         self.assertEqual(len(tool_messages), 1)
         self.assertEqual(tool_messages[0]["content"], "содержимое")
+
+    def test_agent_survives_large_tool_output(self):
+        profile = Profile(name="test", input_budget=2000, max_steps=2)
+        chat_fn, calls = make_chat(
+            [with_tool("read_file", {"path": "a"}), plain("итог")]
+        )
+        messages = [{"role": "user", "content": "читай"}]
+        result = run_agent(
+            profile,
+            messages,
+            TOOLS,
+            lambda name, arguments: "X" * 20000,
+            chat_fn=chat_fn,
+        )
+        self.assertEqual(result.answer, "итог")
+        self.assertEqual(result.reason, "final")
+        self.assertEqual(len(calls), 2)
+        second = calls[1]["messages"]
+        self.assertLessEqual(
+            estimate_messages(second, TOOLS), profile.input_budget
+        )
+        tool_messages = [m for m in second if m.get("role") == "tool"]
+        self.assertEqual(len(tool_messages), 1)
+        self.assertIn("обрезано", tool_messages[0]["content"])
 
     def test_repeat_three_stops(self):
         chat_fn, _ = make_chat([with_tool("read_file", {"path": "a"})])
@@ -207,6 +340,11 @@ class TestAgent(unittest.TestCase):
         self.assertEqual(result.tool_calls, 2)
         self.assertEqual(result.answer, "итог")
         self.assertEqual(len(calls), 3)
+        self.assertIsNone(calls[2]["tools"])
+        self.assertEqual(calls[2]["messages"][-1]["role"], "user")
+        self.assertIn(
+            "Инструменты больше недоступны", calls[2]["messages"][-1]["content"]
+        )
 
     def test_tool_limit_forces_final(self):
         profile = Profile(name="test", input_budget=6000, max_steps=20)
