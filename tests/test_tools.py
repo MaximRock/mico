@@ -1,0 +1,144 @@
+from __future__ import annotations
+
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from mico.tools import (
+    ToolContext,
+    ToolError,
+    _grep_python,
+    default_tools,
+    run_tool,
+    tool_schemas,
+)
+
+
+class TestTools(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        (self.root / "src" / "mico").mkdir(parents=True)
+        (self.root / ".git").mkdir()
+        (self.root / "STATUS.md").write_text("# STATUS\n\nЭтап 2\n", encoding="utf-8")
+        (self.root / "flake.nix").write_text("pkgs.ripgrep\n", encoding="utf-8")
+        (self.root / "src" / "mico" / "agent.py").write_text(
+            "def run_agent(): pass\n", encoding="utf-8"
+        )
+        (self.root / "src" / "mico" / "config.py").write_text(
+            "NAME = 'x'\n", encoding="utf-8"
+        )
+        (self.root / ".git" / "config").write_text("secret\n", encoding="utf-8")
+        self.context = ToolContext(workspace=self.root)
+        self.yes_context = ToolContext(workspace=self.root, confirm=lambda _: True)
+        self.no_context = ToolContext(workspace=self.root, confirm=lambda _: False)
+        self.registry = default_tools()
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def call(self, name: str, arguments: dict, context=None) -> str:
+        return run_tool(self.registry, context or self.context, name, arguments)
+
+    def test_schemas(self):
+        names = {
+            schema["function"]["name"]
+            for schema in tool_schemas(self.registry)
+        }
+        self.assertEqual(
+            names,
+            {"read_file", "list_files", "grep", "write_file", "bash"},
+        )
+
+    def test_read_file_numbered_and_range(self):
+        result = self.call("read_file", {"path": "STATUS.md"})
+        self.assertIn("1  # STATUS", result)
+        self.assertIn("3  Этап 2", result)
+        limited = self.call("read_file", {"path": "STATUS.md", "start": "2", "end": "2"})
+        self.assertIn("2  ", limited)
+        self.assertNotIn("1  # STATUS", limited)
+
+    def test_read_file_rejects_escape(self):
+        with self.assertRaisesRegex(ToolError, "вне рабочей"):
+            self.call("read_file", {"path": "../outside.txt"})
+
+    def test_read_file_requires_path(self):
+        with self.assertRaisesRegex(ToolError, "path"):
+            self.call("read_file", {})
+
+    def test_list_files_depth_and_hidden(self):
+        shallow = self.call("list_files", {"depth": "1"})
+        self.assertIn("STATUS.md", shallow)
+        self.assertIn("src/", shallow)
+        self.assertNotIn(".git/", shallow)
+        deep = self.call("list_files", {"path": "src", "depth": 3})
+        self.assertIn("agent.py", deep)
+        self.assertIn("config.py", deep)
+
+    def test_grep_with_rg(self):
+        result = self.call("grep", {"pattern": "ripgrep", "include": "*.nix"})
+        self.assertIn("flake.nix:1: pkgs.ripgrep", result)
+
+    def test_grep_fallback(self):
+        result = _grep_python(self.context, "Этап", self.root, "*.md")
+        self.assertTrue(any("STATUS.md:3:" in line for line in result))
+
+    def test_grep_bad_regex(self):
+        with self.assertRaisesRegex(ToolError, "невалидный regex"):
+            self.call("grep", {"pattern": "["})
+
+    def test_unknown_tool_and_extra_args(self):
+        with self.assertRaisesRegex(ToolError, "Неизвестный инструмент"):
+            self.call("unknown", {})
+        with self.assertRaisesRegex(ToolError, "Лишние аргументы"):
+            self.call("read_file", {"path": "STATUS.md", "foo": 1})
+
+    def test_write_file_with_confirm(self):
+        result = self.call(
+            "write_file",
+            {"path": "notes.txt", "content": "привет\nмир\n"},
+            self.yes_context,
+        )
+        self.assertEqual((self.root / "notes.txt").read_text(), "привет\nмир\n")
+        self.assertIn("Записано: notes.txt", result)
+        self.assertIn("+привет", result)
+        self.assertEqual(list(self.root.glob(".mico-*.tmp")), [])
+
+    def test_write_file_denied(self):
+        with self.assertRaisesRegex(ToolError, "Отказ"):
+            self.call(
+                "write_file", {"path": "notes.txt", "content": "x"}, self.no_context
+            )
+        self.assertFalse((self.root / "notes.txt").exists())
+
+    def test_write_file_rejects_escape(self):
+        with self.assertRaisesRegex(ToolError, "вне рабочей"):
+            self.call(
+                "write_file",
+                {"path": "../notes.txt", "content": "x"},
+                self.yes_context,
+            )
+
+    def test_bash_with_confirm(self):
+        result = self.call("bash", {"command": "printf pong"}, self.yes_context)
+        self.assertIn("код: 0", result)
+        self.assertIn("pong", result)
+
+    def test_bash_denied_does_not_run(self):
+        with self.assertRaisesRegex(ToolError, "Отказ"):
+            self.call("bash", {"command": "printf bad > bad.txt"}, self.no_context)
+        self.assertFalse((self.root / "bad.txt").exists())
+
+    def test_bash_timeout(self):
+        with patch(
+            "mico.tools.subprocess.run",
+            side_effect=subprocess.TimeoutExpired("cmd", 60),
+        ):
+            with self.assertRaisesRegex(ToolError, "таймаут"):
+                self.call("bash", {"command": "sleep 999"}, self.yes_context)
+
+
+if __name__ == "__main__":
+    unittest.main()

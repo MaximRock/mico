@@ -1,0 +1,296 @@
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from mico.agent import AgentError, run_agent
+from mico.config import Profile
+from mico.context import estimate_messages, estimate_tokens, trim, truncate_output
+from mico.session import (
+    SessionError,
+    append_message,
+    check_workspace,
+    create_session,
+    list_sessions,
+    load_session,
+)
+
+PROFILE = Profile(
+    name="test",
+    context=8192,
+    input_budget=6000,
+    max_tokens=512,
+    max_steps=8,
+)
+TOOLS = [{"type": "function", "function": {"name": "any"}}]
+
+
+def make_chat(responses: list[tuple[dict, dict]]):
+    calls: list[dict] = []
+
+    def chat_fn(profile, messages, tools=None, **kwargs):
+        calls.append({"messages": list(messages), "tools": tools})
+        response = responses[min(len(calls) - 1, len(responses) - 1)]
+        if callable(response):
+            response = response(messages, tools)
+        return response
+
+    return chat_fn, calls
+
+
+def plain(content: str) -> tuple[dict, dict]:
+    return (
+        {"role": "assistant", "content": content},
+        {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+    )
+
+
+def with_tool(name: str, arguments: dict, call_id: str = "call_1") -> tuple[dict, dict]:
+    call = {
+        "id": call_id,
+        "type": "function",
+        "function": {"name": name, "arguments": json.dumps(arguments)},
+    }
+    return (
+        {"role": "assistant", "content": "", "tool_calls": [call]},
+        {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+    )
+
+
+def bad_json(call_id: str = "call_1") -> tuple[dict, dict]:
+    call = {
+        "id": call_id,
+        "type": "function",
+        "function": {"name": "read_file", "arguments": "{bad"},
+    }
+    return (
+        {"role": "assistant", "content": "", "tool_calls": [call]},
+        {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+    )
+
+
+class TestContext(unittest.TestCase):
+    def test_estimate_tokens(self):
+        self.assertEqual(estimate_tokens(""), 0)
+        self.assertGreaterEqual(estimate_tokens("abc"), 1)
+        self.assertGreater(estimate_tokens("a" * 100), estimate_tokens("a" * 10))
+
+    def test_estimate_messages_includes_tools(self):
+        messages = [{"role": "user", "content": "x" * 100}]
+        self.assertGreater(estimate_messages(messages, TOOLS), estimate_messages(messages))
+
+    def test_truncate_output(self):
+        text = "A" * 1000 + "B" * 1000
+        result = truncate_output(text, 100)
+        self.assertLessEqual(len(result), 100)
+        self.assertIn("обрезано", result)
+        self.assertTrue(result.startswith("A"))
+        self.assertTrue(result.endswith("B"))
+
+    def test_trim_keeps_system_and_current(self):
+        system = {"role": "system", "content": "SYS"}
+        old_user = {"role": "user", "content": "старый вопрос"}
+        old_answer = {"role": "assistant", "content": "старый ответ"}
+        current = {"role": "user", "content": "новый вопрос"}
+        tool_call = {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "c1",
+                    "function": {"name": "read_file", "arguments": "{}"},
+                }
+            ],
+        }
+        tool_result = {"role": "tool", "tool_call_id": "c1", "content": "результат"}
+        messages = [system, old_user, old_answer, current, tool_call, tool_result]
+        result = trim(messages, budget=1000)
+        self.assertIn(system, result)
+        self.assertNotIn(old_user, result)
+        self.assertNotIn(old_answer, result)
+        self.assertIn(current, result)
+        self.assertIn(tool_result, result)
+        self.assertIn(tool_call, result)
+
+    def test_trim_respects_budget(self):
+        system = {"role": "system", "content": "SYS"}
+        current = {"role": "user", "content": "новый вопрос"}
+        messages = [
+            system,
+            {"role": "user", "content": "старый " * 100},
+            {"role": "assistant", "content": "ответ " * 100},
+            current,
+        ]
+        budget = estimate_messages([system, current])
+        result = trim(messages, budget=budget)
+        self.assertLessEqual(estimate_messages(result), budget)
+        self.assertIn(system, result)
+        self.assertIn(current, result)
+
+
+class TestAgent(unittest.TestCase):
+    def test_final_answer(self):
+        chat_fn, calls = make_chat([plain("ok")])
+        messages = [{"role": "user", "content": "привет"}]
+        result = run_agent(PROFILE, messages, chat_fn=chat_fn)
+        self.assertEqual(result.answer, "ok")
+        self.assertEqual(result.steps, 1)
+        self.assertEqual(result.reason, "final")
+        self.assertEqual(len(calls), 1)
+
+    def test_tool_call_then_final(self):
+        chat_fn, _ = make_chat(
+            [with_tool("read_file", {"path": "a"}), plain("готово")]
+        )
+        executed = []
+
+        def run_tool(name, arguments):
+            executed.append((name, arguments))
+            return "содержимое"
+
+        messages = [{"role": "user", "content": "прочитай"}]
+        result = run_agent(
+            PROFILE, messages, TOOLS, run_tool, chat_fn=chat_fn
+        )
+        self.assertEqual(result.answer, "готово")
+        self.assertEqual(result.tool_calls, 1)
+        self.assertEqual(result.steps, 2)
+        self.assertEqual(executed, [("read_file", {"path": "a"})])
+        tool_messages = [m for m in messages if m.get("role") == "tool"]
+        self.assertEqual(len(tool_messages), 1)
+        self.assertEqual(tool_messages[0]["content"], "содержимое")
+
+    def test_repeat_three_stops(self):
+        chat_fn, _ = make_chat([with_tool("read_file", {"path": "a"})])
+        executed = []
+
+        def run_tool(name, arguments):
+            executed.append(name)
+            return "ok"
+
+        messages = [{"role": "user", "content": "читай"}]
+        with self.assertRaisesRegex(AgentError, "Останов"):
+            run_agent(PROFILE, messages, TOOLS, run_tool, chat_fn=chat_fn)
+        self.assertEqual(executed, ["read_file"])
+
+    def test_invalid_json_stops(self):
+        chat_fn, calls = make_chat([bad_json()])
+        executed = []
+
+        def run_tool(name, arguments):
+            executed.append(name)
+            return "ok"
+
+        messages = [{"role": "user", "content": "читай"}]
+        with self.assertRaisesRegex(AgentError, "невалидных"):
+            run_agent(PROFILE, messages, TOOLS, run_tool, chat_fn=chat_fn)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(executed, [])
+
+    def test_max_steps_forces_final(self):
+        profile = Profile(name="test", input_budget=6000, max_steps=2)
+        chat_fn, calls = make_chat(
+            [
+                with_tool("read_file", {"path": "a"}, "c1"),
+                with_tool("read_file", {"path": "b"}, "c2"),
+                plain("итог"),
+            ]
+        )
+        messages = [{"role": "user", "content": "читай"}]
+        result = run_agent(
+            profile, messages, TOOLS, lambda name, args: "ok", chat_fn=chat_fn
+        )
+        self.assertEqual(result.reason, "max_steps")
+        self.assertEqual(result.steps, 2)
+        self.assertEqual(result.tool_calls, 2)
+        self.assertEqual(result.answer, "итог")
+        self.assertEqual(len(calls), 3)
+
+    def test_tool_limit_forces_final(self):
+        profile = Profile(name="test", input_budget=6000, max_steps=20)
+        chat_fn, _ = make_chat(
+            [
+                with_tool("read_file", {"path": "a"}, "c1"),
+                with_tool("read_file", {"path": "b"}, "c2"),
+                with_tool("read_file", {"path": "c"}, "c3"),
+                plain("итог"),
+            ]
+        )
+        messages = [{"role": "user", "content": "читай"}]
+        result = run_agent(
+            profile,
+            messages,
+            TOOLS,
+            lambda name, args: "ok",
+            chat_fn=chat_fn,
+            max_tool_calls=2,
+        )
+        self.assertEqual(result.reason, "tool_limit")
+        self.assertEqual(result.tool_calls, 2)
+        self.assertEqual(result.answer, "итог")
+
+    def test_reset_after_write_file(self):
+        profile = Profile(name="test", input_budget=6000, max_steps=4)
+        chat_fn, _ = make_chat(
+            [with_tool("write_file", {"path": "a", "content": "x"})] * 4
+            + [plain("готово")]
+        )
+        executed = []
+
+        def run_tool(name, arguments):
+            executed.append(name)
+            return "ok"
+
+        messages = [{"role": "user", "content": "пиши"}]
+        result = run_agent(profile, messages, TOOLS, run_tool, chat_fn=chat_fn)
+        self.assertEqual(len(executed), 4)
+        self.assertEqual(result.answer, "готово")
+
+    def test_tool_without_runner(self):
+        chat_fn, _ = make_chat([with_tool("read_file", {"path": "a"})])
+        messages = [{"role": "user", "content": "читай"}]
+        with self.assertRaisesRegex(AgentError, "не подключены"):
+            run_agent(PROFILE, messages, chat_fn=chat_fn)
+
+
+class TestSession(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.directory = Path(self.temp.name) / "sessions"
+        self.workspace = Path("/tmp/project")
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_create_append_load(self):
+        session = create_session(self.directory, self.workspace, PROFILE)
+        append_message(session, {"role": "user", "content": "привет"})
+        append_message(session, {"role": "assistant", "content": "здравствуй"})
+        loaded = load_session(session.path)
+        self.assertEqual(loaded.workspace, str(self.workspace))
+        self.assertEqual(loaded.profile, "test")
+        self.assertEqual(len(loaded.messages), 2)
+        self.assertEqual(loaded.messages[1]["content"], "здравствуй")
+
+    def test_list_and_workspace_check(self):
+        first = create_session(self.directory, self.workspace, PROFILE)
+        second = create_session(self.directory, Path("/tmp/other"), PROFILE)
+        sessions = list_sessions(self.directory)
+        self.assertEqual(len(sessions), 2)
+        with self.assertRaises(SessionError):
+            check_workspace(second, self.workspace)
+        check_workspace(first, self.workspace)
+
+    def test_bad_trailing_line_ignored(self):
+        session = create_session(self.directory, self.workspace, PROFILE)
+        append_message(session, {"role": "user", "content": "привет"})
+        with session.path.open("a", encoding="utf-8") as handle:
+            handle.write("{bad\n")
+        loaded = load_session(session.path)
+        self.assertEqual(len(loaded.messages), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

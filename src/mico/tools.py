@@ -1,0 +1,441 @@
+from __future__ import annotations
+
+import difflib
+import fnmatch
+import os
+import re
+import subprocess
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+from .context import truncate_output
+
+MAX_LINES = 400
+MAX_BYTES = 48 * 1024
+MAX_ENTRIES = 300
+MAX_MATCHES = 100
+MAX_DEPTH = 3
+BASH_TIMEOUT = 60
+BASH_OUTPUT_LIMIT = 6000
+DANGEROUS = ("rm -rf", "sudo ", "dd if=", "mkfs", "curl ", "wget ")
+SKIP_DIRS = {".git", "__pycache__", ".direnv", ".venv", "node_modules"}
+
+
+class ToolError(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class ToolContext:
+    workspace: Path
+    confirm: Callable[[str], bool] | None = None
+
+
+@dataclass(frozen=True)
+class Tool:
+    name: str
+    description: str
+    parameters: dict
+    handler: Callable[[dict, ToolContext], str]
+
+
+def _as_int(value: object, name: str, default: int | None = None) -> int | None:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        raise ToolError(f"{name} должен быть целым числом")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.strip().lstrip("-").isdigit():
+        return int(value.strip())
+    raise ToolError(f"{name} должен быть целым числом")
+
+
+def _resolve_path(context: ToolContext, raw: object) -> Path:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ToolError("path должен быть непустой строкой")
+    candidate = Path(raw.strip()).expanduser()
+    if not candidate.is_absolute():
+        candidate = context.workspace / candidate
+    resolved = candidate.resolve()
+    if resolved != context.workspace and context.workspace not in resolved.parents:
+        raise ToolError(f"Путь вне рабочей папки: {raw}")
+    return resolved
+
+
+def _read_file(args: dict, context: ToolContext) -> str:
+    path = _resolve_path(context, args.get("path"))
+    start = _as_int(args.get("start"), "start", 1)
+    if start is None:
+        start = 1
+    end = _as_int(args.get("end"), "end")
+    if start < 1:
+        raise ToolError("start должен быть >= 1")
+    if end is not None and end < start:
+        raise ToolError("end должен быть >= start")
+    limit = end if end is not None else start + MAX_LINES - 1
+    if not path.exists():
+        raise ToolError(f"Файл не найден: {args.get('path')}")
+    if not path.is_file():
+        raise ToolError(f"Это не файл: {args.get('path')}")
+    lines: list[str] = []
+    used = 0
+    truncated = False
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as handle:
+            for number, line in enumerate(handle, 1):
+                if number < start:
+                    continue
+                if number > limit:
+                    truncated = True
+                    break
+                clean = line.rstrip("\n")
+                piece = f"{number:>5}  {clean}"
+                size = len(piece.encode("utf-8"))
+                if used + size > MAX_BYTES:
+                    truncated = True
+                    break
+                lines.append(piece)
+                used += size
+    except OSError as error:
+        raise ToolError(f"Не могу прочитать файл: {error}") from error
+    if truncated:
+        lines.append("...обрезано...")
+    return "\n".join(lines) if lines else "(пусто)"
+
+
+def _list_files(args: dict, context: ToolContext) -> str:
+    path = _resolve_path(context, args.get("path", "."))
+    depth = _as_int(args.get("depth"), "depth", 2)
+    if depth is None:
+        depth = 2
+    if depth < 1 or depth > MAX_DEPTH:
+        raise ToolError(f"depth должен быть от 1 до {MAX_DEPTH}")
+    if not path.exists():
+        raise ToolError(f"Папка не найдена: {args.get('path')}")
+    if path.is_file():
+        return str(path.relative_to(context.workspace))
+    base_depth = 0 if path == context.workspace else len(path.relative_to(context.workspace).parts)
+    entries: list[str] = []
+    for root, dirs, files in os.walk(path, followlinks=False):
+        rel_root = Path(root).relative_to(context.workspace)
+        level = len(rel_root.parts) - base_depth
+        dirs[:] = sorted(name for name in dirs if name not in SKIP_DIRS)
+        if level >= depth:
+            dirs[:] = []
+            continue
+        for name in dirs:
+            entries.append(f"{rel_root / name}/")
+            if len(entries) >= MAX_ENTRIES:
+                break
+        if len(entries) >= MAX_ENTRIES:
+            break
+        for name in sorted(files):
+            entries.append(str(rel_root / name))
+            if len(entries) >= MAX_ENTRIES:
+                break
+        if len(entries) >= MAX_ENTRIES:
+            break
+    if len(entries) >= MAX_ENTRIES:
+        entries.append(f"...показано первые {MAX_ENTRIES} записей...")
+    return "\n".join(entries) if entries else "(пусто)"
+
+
+def _grep_rg(
+    context: ToolContext,
+    pattern: str,
+    path: Path,
+    include: str | None,
+) -> list[str] | None:
+    relative = str(path.relative_to(context.workspace))
+    command = [
+        "rg",
+        "--line-number",
+        "--no-heading",
+        "--with-filename",
+        "--color",
+        "never",
+        "--no-messages",
+        "--max-count",
+        str(MAX_MATCHES),
+    ]
+    if include:
+        command.extend(["--glob", include])
+    command.extend(["--", pattern, relative])
+    try:
+        result = subprocess.run(
+            command,
+            cwd=context.workspace,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except (FileNotFoundError, OSError):
+        return None
+    except subprocess.TimeoutExpired as error:
+        raise ToolError("grep: таймаут") from error
+    if result.returncode not in (0, 1):
+        return None
+    return result.stdout.splitlines()
+
+
+def _grep_python(
+    context: ToolContext,
+    pattern: str,
+    path: Path,
+    include: str | None,
+) -> list[str]:
+    regex = re.compile(pattern)
+    files: list[Path] = []
+    if path.is_file():
+        files = [path]
+    else:
+        for root, dirs, names in os.walk(path, followlinks=False):
+            dirs[:] = sorted(name for name in dirs if name not in SKIP_DIRS)
+            for name in sorted(names):
+                candidate = Path(root) / name
+                if include and not fnmatch.fnmatch(candidate.name, include):
+                    continue
+                files.append(candidate)
+    results: list[str] = []
+    for file in files:
+        try:
+            text = file.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        relative = file.relative_to(context.workspace)
+        for number, line in enumerate(text.splitlines(), 1):
+            if regex.search(line):
+                results.append(f"{relative}:{number}: {line}")
+                if len(results) >= MAX_MATCHES:
+                    return results
+    return results
+
+
+def _grep(args: dict, context: ToolContext) -> str:
+    pattern = args.get("pattern")
+    if not isinstance(pattern, str) or not pattern:
+        raise ToolError("pattern должен быть непустой строкой")
+    try:
+        re.compile(pattern)
+    except re.error as error:
+        raise ToolError(f"невалидный regex: {error}") from error
+    path = _resolve_path(context, args.get("path", "."))
+    include = args.get("include")
+    if include is not None and (not isinstance(include, str) or not include):
+        raise ToolError("include должен быть непустой строкой")
+    lines = _grep_rg(context, pattern, path, include)
+    if lines is None:
+        lines = _grep_python(context, pattern, path, include)
+    formatted: list[str] = []
+    for line in lines:
+        parts = line.split(":", 2)
+        if len(parts) == 3 and parts[1].isdigit():
+            name = parts[0][2:] if parts[0].startswith("./") else parts[0]
+            formatted.append(f"{name}:{parts[1]}: {parts[2].lstrip()}")
+        else:
+            formatted.append(line)
+    formatted = [line for line in formatted if line.strip()][:MAX_MATCHES]
+    return "\n".join(formatted) if formatted else "Совпадений нет."
+
+
+def _confirm(context: ToolContext, prompt: str) -> bool:
+    if context.confirm is None:
+        return False
+    return context.confirm(prompt)
+
+
+def _make_diff(path: Path, new_content: str) -> str:
+    old = ""
+    if path.exists() and path.is_file():
+        old = path.read_text(encoding="utf-8", errors="replace")
+    diff = "".join(
+        difflib.unified_diff(
+            old.splitlines(keepends=True),
+            new_content.splitlines(keepends=True),
+            fromfile=str(path.name),
+            tofile=str(path.name),
+        )
+    )
+    return diff or "(без изменений)"
+
+
+def _write_file(args: dict, context: ToolContext) -> str:
+    path = _resolve_path(context, args.get("path"))
+    content = args.get("content")
+    if not isinstance(content, str):
+        raise ToolError("content должен быть строкой")
+    diff = _make_diff(path, content)
+    relative = path.relative_to(context.workspace)
+    prompt = f"Записать {relative}?\n{diff}\n"
+    if not _confirm(context, prompt):
+        raise ToolError("Отказ пользователя: запись отменена.")
+    temporary: str | None = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        descriptor, temporary = tempfile.mkstemp(
+            dir=path.parent, prefix=".mico-", suffix=".tmp"
+        )
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        if path.exists():
+            os.chmod(temporary, path.stat().st_mode)
+        os.replace(temporary, path)
+        temporary = None
+    except OSError as error:
+        raise ToolError(f"Не могу записать файл: {error}") from error
+    finally:
+        if temporary:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+    lines = len(content.splitlines())
+    size = len(content.encode("utf-8"))
+    return f"Записано: {relative} ({lines} строк, {size} байт)\n{diff}"
+
+
+def _bash(args: dict, context: ToolContext) -> str:
+    command = args.get("command")
+    if not isinstance(command, str) or not command.strip():
+        raise ToolError("command должен быть непустой строкой")
+    warning = ""
+    if any(pattern in command for pattern in DANGEROUS):
+        warning = "\nВНИМАНИЕ: похоже на опасную команду.\n"
+    prompt = f"Выполнить в {context.workspace}:\n{command}{warning}\n"
+    if not _confirm(context, prompt):
+        raise ToolError("Отказ пользователя: команда не выполнена.")
+    try:
+        result = subprocess.run(
+            command,
+            shell=True,
+            cwd=context.workspace,
+            capture_output=True,
+            text=True,
+            timeout=BASH_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise ToolError(f"bash: таймаут {BASH_TIMEOUT} секунд") from error
+    except OSError as error:
+        raise ToolError(f"Не могу запустить команду: {error}") from error
+    output = (result.stdout or "") + (result.stderr or "")
+    return f"код: {result.returncode}\n{truncate_output(output, BASH_OUTPUT_LIMIT) or '(пусто)'}"
+
+
+def default_tools() -> dict[str, Tool]:
+    return {
+        "read_file": Tool(
+            name="read_file",
+            description="Read a text file, optionally only a range of lines.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "File path inside the workspace."},
+                    "start": {"type": "integer", "description": "First line, 1-based."},
+                    "end": {"type": "integer", "description": "Last line, inclusive."},
+                },
+                "required": ["path"],
+            },
+            handler=_read_file,
+        ),
+        "list_files": Tool(
+            name="list_files",
+            description="List files and folders inside the workspace.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Folder to list, default is '.'."},
+                    "depth": {"type": "integer", "description": "Depth from 1 to 3, default is 2."},
+                },
+                "required": [],
+            },
+            handler=_list_files,
+        ),
+        "grep": Tool(
+            name="grep",
+            description="Search text with a regex and print path:line: text.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string", "description": "Regular expression to search."},
+                    "path": {"type": "string", "description": "File or folder, default is '.'."},
+                    "include": {"type": "string", "description": "Optional filename glob, like '*.py'."},
+                },
+                "required": ["pattern"],
+            },
+            handler=_grep,
+        ),
+        "write_file": Tool(
+            name="write_file",
+            description="Write or replace a text file after user confirmation.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "File path inside the workspace."},
+                    "content": {"type": "string", "description": "Full new file content."},
+                },
+                "required": ["path", "content"],
+            },
+            handler=_write_file,
+        ),
+        "bash": Tool(
+            name="bash",
+            description="Run a shell command in the workspace after user confirmation.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string", "description": "Command to execute."},
+                },
+                "required": ["command"],
+            },
+            handler=_bash,
+        ),
+    }
+
+
+def tool_schemas(tools: dict[str, Tool] | None = None) -> list[dict]:
+    registry = tools if tools is not None else default_tools()
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": tool.name,
+                "description": tool.description,
+                "parameters": tool.parameters,
+            },
+        }
+        for tool in registry.values()
+    ]
+
+
+def run_tool(
+    registry: dict[str, Tool],
+    context: ToolContext,
+    name: str,
+    arguments: dict,
+) -> str:
+    tool = registry.get(name)
+    if tool is None:
+        available = ", ".join(sorted(registry))
+        raise ToolError(f"Неизвестный инструмент «{name}». Доступны: {available}")
+    if not isinstance(arguments, dict):
+        raise ToolError("Аргументы должны быть объектом JSON")
+    allowed = set(tool.parameters.get("properties", {}))
+    extra = set(arguments) - allowed
+    if extra:
+        raise ToolError(f"Лишние аргументы: {', '.join(sorted(extra))}")
+    return tool.handler(arguments, context)
+
+
+def system_prompt(workspace: Path) -> str:
+    return (
+        "Ты — mico, терминальный ассистент для локальной модели. "
+        "Отвечай по-русски, коротко и по делу. "
+        f"Рабочая папка: {workspace}. Читай файлы только через инструменты, "
+        "пути должны быть внутри рабочей папки. "
+        "Если нужно узнать код или текст файла — вызови инструмент. "
+        "Запись файлов и запуск команд требуют подтверждения пользователя. "
+        "Когда ответ готов, дай финальный ответ без вызовов инструментов."
+    )
