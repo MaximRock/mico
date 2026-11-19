@@ -3,3 +3,4 @@ __pycache__/
 .direnv/
 *.jsonl
 .venv/
+docs/
