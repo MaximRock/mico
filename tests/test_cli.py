@@ -1,12 +1,35 @@
 from __future__ import annotations
 
 import io
+import os
+import pty
+import threading
 import termios
+import tty
+import tempfile
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
 from unittest.mock import patch
 
-from mico.__main__ import _enable_utf8_input, _read_line, _restore_terminal
+from mico.agent import AgentResult
+from mico.__main__ import (
+    _ask,
+    _enable_utf8_input,
+    _model_name_for_header,
+    _print_answer,
+    _read_line,
+    _read_line_interactive,
+    _run_repl,
+    _restore_terminal,
+    _selected_width,
+)
+from mico.config import Config, ConfigError, Profile
+from mico.llm import LLMError
+from mico.session import load_session
+from mico.themes import get_theme
+from mico.tools import ToolContext, default_tools, system_prompt, tool_schemas
+from mico.ui import UI, make_ui
 
 
 class TestReadLine(unittest.TestCase):
@@ -20,6 +43,64 @@ class TestReadLine(unittest.TestCase):
         with patch("builtins.input", side_effect=error), redirect_stderr(output):
             self.assertIsNone(_read_line("mico> "))
         self.assertIn("кодировк", output.getvalue())
+
+
+class TestPrintAnswer(unittest.TestCase):
+    def test_pipe_keeps_old_format(self):
+        output = io.StringIO()
+        ui = make_ui("terminal", "auto", stream=output, env={})
+        _print_answer({"content": "ответ\n"}, {}, False, ui)
+        self.assertEqual(output.getvalue(), "ответ\n")
+
+    def test_empty_answer_marker(self):
+        output = io.StringIO()
+        ui = make_ui("terminal", "auto", stream=output, env={})
+        _print_answer({}, {}, False, ui)
+        self.assertEqual(output.getvalue(), "[пустой ответ]\n")
+
+
+class TestWidth(unittest.TestCase):
+    def test_auto(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertIsNone(_selected_width(None))
+
+    def test_env(self):
+        with patch.dict(os.environ, {"MICO_WIDTH": "100"}, clear=False):
+            self.assertEqual(_selected_width(None), 100)
+
+    def test_cli_overrides_env(self):
+        with patch.dict(os.environ, {"MICO_WIDTH": "100"}, clear=False):
+            self.assertEqual(_selected_width("90"), 90)
+
+    def test_invalid(self):
+        with self.assertRaises(ConfigError):
+            _selected_width("ноль")
+
+    def test_zero(self):
+        with self.assertRaises(ConfigError):
+            _selected_width("0")
+
+
+class TestHeaderModel(unittest.TestCase):
+    @patch("mico.__main__.resolve_model")
+    def test_resolves_auto_to_server_model(self, resolve_model):
+        resolve_model.return_value = (
+            "/models/Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf"
+        )
+        profile = Profile(name="qwen3-coder-30b", model="auto")
+
+        self.assertEqual(
+            _model_name_for_header(profile),
+            "/models/Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf",
+        )
+        resolve_model.assert_called_once_with(profile)
+
+    @patch("mico.__main__.resolve_model", side_effect=LLMError("server is down"))
+    def test_falls_back_to_profile_when_server_is_unavailable(self, resolve_model):
+        profile = Profile(name="qwen3-coder-30b", model="auto")
+
+        self.assertEqual(_model_name_for_header(profile), "qwen3-coder-30b")
+        resolve_model.assert_called_once_with(profile)
 
 
 class TestTerminalInput(unittest.TestCase):
@@ -53,6 +134,428 @@ class TestTerminalInput(unittest.TestCase):
         _restore_terminal(attrs)
 
         tcsetattr.assert_called_once_with(0, termios.TCSANOW, attrs)
+
+
+class TestLineInteractiveInput(unittest.TestCase):
+    def _read_from_pty(self, ui, line_style: bool, text: bytes) -> tuple[str, str]:
+        master, slave = pty.openpty()
+        ready = threading.Event()
+        result: list[str] = []
+        real_setcbreak = tty.setcbreak
+
+        class Stdin:
+            def fileno(self) -> int:
+                return slave
+
+            def isatty(self) -> bool:
+                return True
+
+        def set_cbreak(fd: int, when: int) -> None:
+            real_setcbreak(fd, when)
+            ready.set()
+
+        def read_input() -> None:
+            result.append(_read_line_interactive(ui, line_style=line_style))
+
+        try:
+            with patch("mico.__main__.sys.stdin", Stdin()), patch(
+                "mico.__main__.tty.setcbreak", side_effect=set_cbreak
+            ):
+                reader = threading.Thread(target=read_input)
+                reader.start()
+                if not ready.wait(2):
+                    os.write(master, b"\n")
+                    reader.join(2)
+                    self.fail("line input did not enter cbreak mode")
+                os.write(master, text + b"\r")
+                reader.join(2)
+                self.assertFalse(reader.is_alive(), "line input did not finish")
+        finally:
+            os.close(master)
+            os.close(slave)
+
+        return result[0], ui.stream.getvalue()
+
+    def test_line_wrapped_input_is_redrawn_and_cleared(self):
+        output = io.StringIO()
+        ui = UI(get_theme("line"), color=False, stream=output, width=20)
+        text, rendered = self._read_from_pty(
+            ui, True, b"abcdefghijklmnopq"
+        )
+        self.assertEqual(text, "abcdefghijklmnopq")
+        self.assertIn("Ваш запрос…", rendered)
+        self.assertIn("▌ › abcdefghijklmnop", rendered)
+        self.assertIn("▌   q", rendered)
+        self.assertIn("\x1b[2K", rendered)
+
+    def test_boxed_input_is_redrawn_and_cleared(self):
+        output = io.StringIO()
+        ui = UI(get_theme("terminal"), color=False, stream=output, width=20)
+        text, rendered = self._read_from_pty(ui, False, b"abcdefghijklmnopq")
+        self.assertEqual(text, "abcdefghijklmnopq")
+        self.assertIn("Введите", rendered)
+        self.assertIn("│ › abcdefghijklmn", rendered)
+        self.assertIn("│   opq", rendered)
+        self.assertIn("\x1b[2K", rendered)
+
+
+class TestReplInterrupt(unittest.TestCase):
+    def test_interrupt_rolls_back_and_does_not_persist_partial_turn(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            profile = Profile(name="test")
+            config = Config(
+                default_profile="test",
+                session_dir=workspace / "sessions",
+                profiles={"test": profile},
+            )
+            errors = io.StringIO()
+            ui = UI(
+                get_theme("terminal"),
+                color=False,
+                plain=True,
+                stream=io.StringIO(),
+                err_stream=errors,
+            )
+            read_inputs = iter(
+                [("первый вопрос", None), ("прервать", None), ("/exit", None)]
+            )
+            seen_messages: list[list[dict]] = []
+            calls = 0
+
+            def fake_ask(profile, messages, schemas, context, registry, ui):
+                nonlocal calls
+                seen_messages.append(messages)
+                if calls == 0:
+                    calls += 1
+                    answer = {"role": "assistant", "content": "завершённый ответ"}
+                    messages.append(answer)
+                    return AgentResult(messages, "завершённый ответ", 1, 0, {}, "final")
+                messages.append(
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{"id": "partial", "function": {"name": "read_file"}}],
+                    }
+                )
+                messages.append(
+                    {"role": "tool", "tool_call_id": "partial", "content": "обрывок"}
+                )
+                raise KeyboardInterrupt
+
+            with patch("mico.__main__._enable_utf8_input", return_value=None), patch(
+                "mico.__main__._read_line_for_ui", side_effect=lambda ui: next(read_inputs)
+            ), patch("mico.__main__._ask", side_effect=fake_ask), redirect_stdout(io.StringIO()):
+                result = _run_repl(
+                    profile,
+                    config,
+                    workspace,
+                    False,
+                    [],
+                    ToolContext(workspace),
+                    {},
+                    ui,
+                )
+
+            self.assertEqual(result, 0)
+            self.assertIn("Ход прерван и не сохранён", errors.getvalue())
+            self.assertEqual(
+                [message.get("role") for message in seen_messages[-1]],
+                ["system", "user", "assistant"],
+            )
+            sessions = list(config.session_dir.glob("*.jsonl"))
+            self.assertEqual(len(sessions), 1)
+            loaded = load_session(sessions[0])
+            self.assertEqual(
+                [message.get("role") for message in loaded.messages],
+                ["user", "assistant"],
+            )
+            self.assertNotIn("прервать", [message.get("content") for message in loaded.messages])
+
+    def test_ctrl_c_at_input_cancels_input_but_keeps_repl_open(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            profile = Profile(name="test")
+            config = Config(
+                default_profile="test",
+                session_dir=workspace / "sessions",
+                profiles={"test": profile},
+            )
+            errors = io.StringIO()
+            ui = UI(
+                get_theme("terminal"),
+                color=False,
+                plain=True,
+                stream=io.StringIO(),
+                err_stream=errors,
+            )
+            with patch("mico.__main__._enable_utf8_input", return_value=None), patch(
+                "mico.__main__._read_line_for_ui",
+                side_effect=[KeyboardInterrupt(), ("/exit", None)],
+            ) as read_input, redirect_stdout(io.StringIO()):
+                result = _run_repl(
+                    profile,
+                    config,
+                    workspace,
+                    False,
+                    [],
+                    ToolContext(workspace),
+                    {},
+                    ui,
+                )
+
+            self.assertEqual(result, 0)
+            self.assertEqual(read_input.call_count, 2)
+            self.assertIn("Ввод отменён", errors.getvalue())
+
+class TestReplCommands(unittest.TestCase):
+    def _run(self, config, profile, workspace, ui, inputs, ask):
+        output = io.StringIO()
+        with patch("mico.__main__._enable_utf8_input", return_value=None), patch(
+            "mico.__main__._read_line_for_ui", side_effect=inputs
+        ), patch("mico.__main__._ask", side_effect=ask), redirect_stdout(output):
+            result = _run_repl(
+                profile,
+                config,
+                workspace,
+                False,
+                [],
+                ToolContext(workspace),
+                {},
+                ui,
+            )
+        return result, output.getvalue()
+
+    def _setup(self, workspace: Path):
+        profile = Profile(name="test")
+        config = Config(
+            default_profile="test",
+            session_dir=workspace / "sessions",
+            profiles={"test": profile},
+        )
+        ui = UI(
+            get_theme("terminal"),
+            color=False,
+            plain=True,
+            stream=io.StringIO(),
+            err_stream=io.StringIO(),
+        )
+        return config, profile, ui
+
+    def _fake_ask(self, seen: list[list[str]]):
+        def ask(profile, messages, schemas, context, registry, ui):
+            seen.append(
+                [m.get("content") for m in messages if m.get("role") == "user"]
+            )
+            answer = "ответ"
+            messages.append({"role": "assistant", "content": answer})
+            return AgentResult(messages, answer, 1, 0, {}, "final")
+
+        return ask
+
+    def test_help_lists_commands_and_exit_shows_resume_hint(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            config, profile, ui = self._setup(workspace)
+            result, output = self._run(
+                config,
+                profile,
+                workspace,
+                ui,
+                [("привет", None), ("/help", None), ("/exit", None)],
+                self._fake_ask([]),
+            )
+
+            self.assertEqual(result, 0)
+            self.assertIn("/new", output)
+            self.assertIn("/resume", output)
+            self.assertIn("Продолжить: /resume", output)
+
+    def test_new_starts_fresh_session_and_keeps_old(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            config, profile, ui = self._setup(workspace)
+            seen: list[list[str]] = []
+            result, output = self._run(
+                config,
+                profile,
+                workspace,
+                ui,
+                [("первый", None), ("/new", None), ("второй", None), ("/exit", None)],
+                self._fake_ask(seen),
+            )
+
+            self.assertEqual(result, 0)
+            self.assertEqual(seen, [["первый"], ["второй"]])
+            self.assertIn("Новая сессия:", output)
+            self.assertEqual(len(list(config.session_dir.glob("*.jsonl"))), 2)
+
+    def test_resume_restores_history_and_appends_to_same_session(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            config, profile, ui = self._setup(workspace)
+            self._run(
+                config,
+                profile,
+                workspace,
+                ui,
+                [("первый", None), ("/exit", None)],
+                self._fake_ask([]),
+            )
+            (session_path,) = list(config.session_dir.glob("*.jsonl"))
+            session_id = load_session(session_path).id
+
+            seen: list[list[str]] = []
+            result, output = self._run(
+                config,
+                profile,
+                workspace,
+                self._setup(workspace)[2],
+                [
+                    (f"/resume {session_id}", None),
+                    ("второй", None),
+                    ("/exit", None),
+                ],
+                self._fake_ask(seen),
+            )
+
+            self.assertEqual(result, 0)
+            self.assertIn("Загружена сессия", output)
+            self.assertEqual(seen, [["первый", "второй"]])
+            loaded = load_session(session_path)
+            self.assertEqual(
+                [message.get("role") for message in loaded.messages],
+                ["user", "assistant", "user", "assistant"],
+            )
+
+    def test_resume_without_sessions_reports_nothing(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            config, profile, ui = self._setup(workspace)
+            result, output = self._run(
+                config,
+                profile,
+                workspace,
+                ui,
+                [("/resume", None), ("/exit", None)],
+                self._fake_ask([]),
+            )
+
+            self.assertEqual(result, 0)
+            self.assertIn("Сессий для этой папки нет.", output)
+
+
+class TestAskMemory(unittest.TestCase):
+    def _ui(self) -> UI:
+        return UI(
+            get_theme("terminal"),
+            color=False,
+            plain=True,
+            stream=io.StringIO(),
+            err_stream=io.StringIO(),
+        )
+
+    def test_ask_puts_recent_exact_path_into_system_note(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            (workspace / "modules").mkdir()
+            (workspace / "modules" / "home-manager.nix").write_text(
+                "{}\n", encoding="utf-8"
+            )
+            profile = Profile(name="test")
+            context = ToolContext(workspace)
+            registry = default_tools()
+            messages = [
+                {"role": "system", "content": system_prompt(workspace)},
+                {"role": "user", "content": "покажи modules/home-manager.nix"},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "c1",
+                            "function": {
+                                "name": "read_file",
+                                "arguments": '{"path": "modules/home-manager.nix"}',
+                            },
+                        }
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "c1",
+                    "name": "read_file",
+                    "content": "1  {}",
+                },
+                {"role": "assistant", "content": "готово"},
+                {"role": "user", "content": "покажи ещё раз home-manager.nix"},
+            ]
+            captured: dict = {}
+
+            def fake_run_agent(profile, messages, tools=None, run_tool=None, **kwargs):
+                captured["system"] = messages[0]["content"]
+                return AgentResult(messages, "ок", 1, 0, {}, "final")
+
+            with patch("mico.__main__.run_agent", side_effect=fake_run_agent):
+                _ask(
+                    profile,
+                    messages,
+                    tool_schemas(registry),
+                    context,
+                    registry,
+                    self._ui(),
+                )
+
+            self.assertIn("Недавние файлы", captured["system"])
+            self.assertIn("modules/home-manager.nix", captured["system"])
+
+    def test_ask_does_not_remember_failed_path(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            profile = Profile(name="test")
+            context = ToolContext(workspace)
+            registry = default_tools()
+            messages = [
+                {"role": "system", "content": system_prompt(workspace)},
+                {"role": "user", "content": "покажи нет-такого.py"},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "c1",
+                            "function": {
+                                "name": "read_file",
+                                "arguments": '{"path": "нет-такого.py"}',
+                            },
+                        }
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "c1",
+                    "name": "read_file",
+                    "content": "Ошибка инструмента: Файл не найден: нет-такого.py",
+                },
+                {"role": "user", "content": "привет"},
+            ]
+            captured: dict = {}
+
+            def fake_run_agent(profile, messages, tools=None, run_tool=None, **kwargs):
+                captured["system"] = messages[0]["content"]
+                return AgentResult(messages, "ок", 1, 0, {}, "final")
+
+            with patch("mico.__main__.run_agent", side_effect=fake_run_agent):
+                _ask(
+                    profile,
+                    messages,
+                    tool_schemas(registry),
+                    context,
+                    registry,
+                    self._ui(),
+                )
+
+            self.assertNotIn("нет-такого.py", captured["system"])
 
 
 if __name__ == "__main__":

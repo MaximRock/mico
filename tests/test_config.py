@@ -7,7 +7,13 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from mico.config import ConfigError, default_profiles, load_config, select_profile
+from mico.config import (
+    ConfigError,
+    default_profiles,
+    load_config,
+    select_profile,
+    select_theme,
+)
 
 
 class TestConfig(unittest.TestCase):
@@ -88,6 +94,43 @@ class TestConfig(unittest.TestCase):
         config = load_config(self.path)
         with self.assertRaisesRegex(ConfigError, "Неизвестный профиль"):
             select_profile(config, name="nope")
+
+    def test_default_theme(self):
+        self.write({})
+        self.assertEqual(load_config(self.path).theme, "terminal")
+
+    def test_config_theme(self):
+        self.write({"theme": "line"})
+        self.assertEqual(load_config(self.path).theme, "line")
+
+    def test_invalid_config_theme(self):
+        self.write({"theme": "nope"})
+        with self.assertRaisesRegex(ConfigError, "Неизвестная тема"):
+            load_config(self.path)
+
+    def test_config_theme_not_string(self):
+        self.write({"theme": 1})
+        with self.assertRaisesRegex(ConfigError, "theme"):
+            load_config(self.path)
+
+    def test_theme_precedence(self):
+        self.write({"theme": "line"})
+        config = load_config(self.path)
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(select_theme(config), "line")
+        with patch.dict(os.environ, {"MICO_THEME": "terminal"}, clear=False):
+            self.assertEqual(select_theme(config), "terminal")
+            self.assertEqual(select_theme(config, "line"), "line")
+
+    def test_unknown_theme_selection(self):
+        self.write({})
+        config = load_config(self.path)
+        with patch.dict(os.environ, {}, clear=True):
+            with self.assertRaisesRegex(ConfigError, "Неизвестная тема"):
+                select_theme(config, "nope")
+        with patch.dict(os.environ, {"MICO_THEME": "nope"}, clear=False):
+            with self.assertRaisesRegex(ConfigError, "Неизвестная тема"):
+                select_theme(config)
 
 
 if __name__ == "__main__":

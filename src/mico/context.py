@@ -5,7 +5,7 @@ from typing import Any
 
 CHAT_OVERHEAD = 8
 MESSAGE_OVERHEAD = 4
-KEEP_RECENT = 6
+KEEP_RECENT_TURNS = 3
 TOOL_RESULT_LIMIT = 6000
 MIN_TOOL_RESULT = 500
 
@@ -64,24 +64,23 @@ def truncate_output(text: str, limit: int = TOOL_RESULT_LIMIT) -> str:
     return text[:head] + marker + suffix
 
 
-def _groups(messages: list[dict]) -> list[dict]:
-    groups: list[dict] = []
+def _turns(messages: list[dict]) -> list[dict]:
+    turns: list[dict] = []
     for index, message in enumerate(messages):
-        role = message.get("role")
-        if role == "system":
+        if message.get("role") == "system":
             continue
-        if role == "tool" and groups:
-            groups[-1]["messages"].append(message)
-            groups[-1]["indices"].append(index)
+        if message.get("role") == "user" or not turns:
+            turns.append({"messages": [message], "indices": [index]})
         else:
-            groups.append({"messages": [message], "indices": [index]})
-    return groups
+            turns[-1]["messages"].append(message)
+            turns[-1]["indices"].append(index)
+    return turns
 
 
-def _flatten(system: list[dict], groups: list[dict], start: int) -> list[dict]:
+def _flatten(system: list[dict], turns: list[dict], start: int) -> list[dict]:
     result = list(system)
-    for group in groups[start:]:
-        result.extend(group["messages"])
+    for turn in turns[start:]:
+        result.extend(turn["messages"])
     return result
 
 
@@ -115,39 +114,31 @@ def trim(
     messages: list[dict],
     tools: list[dict] | None = None,
     budget: int = 11000,
-    keep_recent: int = KEEP_RECENT,
+    keep_recent_turns: int = KEEP_RECENT_TURNS,
 ) -> list[dict]:
     system = [message for message in messages if message.get("role") == "system"]
-    groups = _groups(messages)
-    if not groups:
+    turns = _turns(messages)
+    if not turns:
         return system
 
     last_user = max(
         (index for index, message in enumerate(messages) if message.get("role") == "user"),
         default=-1,
     )
-    current_group = len(groups)
+    current_turn = len(turns)
     if last_user >= 0:
-        for group_index, group in enumerate(groups):
-            if last_user in group["indices"]:
-                current_group = group_index
+        for turn_index, turn in enumerate(turns):
+            if last_user in turn["indices"]:
+                current_turn = turn_index
                 break
 
-    recent_group = len(groups)
-    if keep_recent > 0:
-        count = 0
-        recent_group = 0
-        for group_index in range(len(groups) - 1, -1, -1):
-            count += len(groups[group_index]["messages"])
-            recent_group = group_index
-            if count >= keep_recent:
-                break
-
-    start = min(current_group, recent_group)
-    result = _flatten(system, groups, start)
-    while estimate_messages(result, tools) > budget and start < current_group:
-        start += 1
-        result = _flatten(system, groups, start)
+    start = max(0, current_turn - max(0, keep_recent_turns))
+    result = _flatten(system, turns, start)
     if estimate_messages(result, tools) > budget:
         result = _shrink_tool_results(result, tools, budget)
+    while estimate_messages(result, tools) > budget and start < current_turn:
+        start += 1
+        result = _flatten(system, turns, start)
+        if estimate_messages(result, tools) > budget:
+            result = _shrink_tool_results(result, tools, budget)
     return result

@@ -106,7 +106,7 @@ class TestContext(unittest.TestCase):
         }
         tool_result = {"role": "tool", "tool_call_id": "c1", "content": "результат"}
         messages = [system, old_user, old_answer, current, tool_call, tool_result]
-        result = trim(messages, budget=1000, keep_recent=3)
+        result = trim(messages, budget=1000, keep_recent_turns=0)
         self.assertIn(system, result)
         self.assertNotIn(old_user, result)
         self.assertNotIn(old_answer, result)
@@ -237,6 +237,121 @@ class TestContext(unittest.TestCase):
         result = trim(messages, budget=1000)
 
         self.assertEqual(result, messages)
+
+    def test_trim_keeps_complete_file_lookup_turn_with_followup(self):
+        system = {"role": "system", "content": "SYS"}
+        user_lookup = {"role": "user", "content": "найди файл modules"}
+        list_call = {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "list-1",
+                    "function": {
+                        "name": "list_files",
+                        "arguments": '{"path":"modules"}',
+                    },
+                }
+            ],
+        }
+        list_result = {
+            "role": "tool",
+            "tool_call_id": "list-1",
+            "name": "list_files",
+            "content": "modules/home-manager.nix",
+        }
+        lookup_answer = {
+            "role": "assistant",
+            "content": "Нашёл modules/home-manager.nix.",
+        }
+        current = {"role": "user", "content": "покажи код этого файла"}
+        messages = [system, user_lookup, list_call, list_result, lookup_answer, current]
+
+        result = trim(messages, budget=1000, keep_recent_turns=1)
+
+        self.assertEqual(result, messages)
+        self.assertIn("modules/home-manager.nix", result[3]["content"])
+
+    def test_trim_drops_only_whole_old_turns(self):
+        system = {"role": "system", "content": "SYS"}
+        old_turn = [
+            {"role": "user", "content": "старый запрос"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "old", "function": {"name": "list_files"}}],
+            },
+            {"role": "tool", "tool_call_id": "old", "content": "старый результат"},
+            {"role": "assistant", "content": "старый итог"},
+        ]
+        recent_turn = [
+            {"role": "user", "content": "последний завершённый запрос"},
+            {"role": "assistant", "content": "последний завершённый ответ"},
+        ]
+        current = {"role": "user", "content": "новый запрос"}
+
+        result = trim(
+            [system, *old_turn, *recent_turn, current],
+            budget=1000,
+            keep_recent_turns=1,
+        )
+
+        self.assertEqual(result, [system, *recent_turn, current])
+
+    def test_trim_compresses_tool_output_before_dropping_recent_turn(self):
+        system = {"role": "system", "content": "SYS"}
+        user = {"role": "user", "content": "посмотри файл"}
+        tool_call = {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "read-1",
+                    "function": {"name": "read_file", "arguments": '{"path":"a"}'},
+                }
+            ],
+        }
+        tool_result = {
+            "role": "tool",
+            "tool_call_id": "read-1",
+            "name": "read_file",
+            "content": "X" * 6000,
+        }
+        answer = {"role": "assistant", "content": "Это содержимое."}
+        current = {"role": "user", "content": "поясни его"}
+        minimum_result = truncate_output(tool_result["content"], 500)
+        budget = estimate_messages(
+            [system, user, tool_call, {**tool_result, "content": minimum_result}, answer, current]
+        )
+
+        result = trim(
+            [system, user, tool_call, tool_result, answer, current],
+            budget=budget,
+            keep_recent_turns=1,
+        )
+
+        self.assertIn(user, result)
+        self.assertIn(current, result)
+        result_tool = next(message for message in result if message.get("role") == "tool")
+        self.assertLessEqual(len(result_tool["content"]), 500)
+        self.assertIn("обрезано", result_tool["content"])
+        self.assertLessEqual(estimate_messages(result), budget)
+
+    def test_trim_default_keeps_three_complete_turns_and_current(self):
+        system = {"role": "system", "content": "SYS"}
+        turns = [
+            [
+                {"role": "user", "content": f"вопрос {index}"},
+                {"role": "assistant", "content": f"ответ {index}"},
+            ]
+            for index in range(4)
+        ]
+        current = {"role": "user", "content": "текущий вопрос"}
+
+        result = trim([system, *[item for turn in turns for item in turn], current])
+
+        self.assertNotIn(turns[0][0], result)
+        self.assertEqual(result, [system, *turns[1], *turns[2], *turns[3], current])
 
 
 class TestAgent(unittest.TestCase):

@@ -5,6 +5,8 @@ import os
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 
+from .themes import DEFAULT_THEME, ThemeError, get_theme
+
 DEFAULT_PROFILE = "qwen35-9b"
 DEFAULT_BASE_URL = "http://127.0.0.1:8080/v1"
 DEFAULT_TEMPLATE_KWARGS = {"enable_thinking": False}
@@ -12,7 +14,7 @@ DEFAULT_TEMPLATE_KWARGS = {"enable_thinking": False}
 _STRING_FIELDS = {"base_url", "model"}
 _INT_FIELDS = {"context", "input_budget", "max_tokens", "max_steps"}
 _FLOAT_FIELDS = {"temperature", "timeout_connect", "timeout_read"}
-_ALLOWED_TOP_LEVEL = {"default_profile", "profiles", "session_dir"}
+_ALLOWED_TOP_LEVEL = {"default_profile", "profiles", "session_dir", "theme"}
 
 
 class ConfigError(Exception):
@@ -41,6 +43,7 @@ class Config:
     default_profile: str
     session_dir: Path
     profiles: dict[str, Profile]
+    theme: str = DEFAULT_THEME
     source: Path | None = None
 
 
@@ -139,6 +142,7 @@ def load_config(path: Path | None = None) -> Config:
     source = Path(path).expanduser() if explicit else config_path()
     profiles = default_profiles()
     default_profile = DEFAULT_PROFILE
+    theme = DEFAULT_THEME
     session_dir = state_dir() / "sessions"
     exists = source.exists()
     if exists:
@@ -177,12 +181,22 @@ def load_config(path: Path | None = None) -> Config:
             if not isinstance(raw_dir, str) or not raw_dir.strip():
                 raise ConfigError(f"Конфиг {source}: session_dir должен быть строкой")
             session_dir = Path(raw_dir).expanduser()
+        if "theme" in data:
+            theme = data["theme"]
+            if not isinstance(theme, str) or not theme.strip():
+                raise ConfigError(f"Конфиг {source}: theme должен быть непустой строкой")
+            theme = theme.strip()
+            try:
+                get_theme(theme)
+            except ThemeError as error:
+                raise ConfigError(f"Конфиг {source}: {error}") from error
     elif explicit:
         raise ConfigError(f"Конфиг не найден: {source}")
     return Config(
         default_profile=default_profile,
         session_dir=session_dir,
         profiles=profiles,
+        theme=theme,
         source=source if exists else None,
     )
 
@@ -216,3 +230,12 @@ def select_profile(
     profile = replace(profile, base_url=profile.base_url.rstrip("/"))
     _validate_profile(profile)
     return profile
+
+
+def select_theme(config: Config, name: str | None = None) -> str:
+    theme_name = name or os.environ.get("MICO_THEME") or config.theme
+    try:
+        get_theme(theme_name)
+    except ThemeError as error:
+        raise ConfigError(str(error)) from error
+    return theme_name

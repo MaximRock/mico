@@ -2,16 +2,29 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import codecs
+import datetime
+import os
 import sys
 import termios
+import tty
+from dataclasses import replace
 from pathlib import Path
 from typing import Callable
 
 from . import __version__
 from .agent import AgentError, AgentResult, run_agent
-from .config import Config, ConfigError, Profile, load_config, select_profile
+from .config import (
+    Config,
+    ConfigError,
+    Profile,
+    load_config,
+    select_profile,
+    select_theme,
+)
 from .context import estimate_messages
-from .llm import LLMError
+from .llm import LLMError, resolve_model
+from .memory import memory_note, recent_paths, retrieval_note
 from .session import (
     Session,
     SessionError,
@@ -22,6 +35,27 @@ from .session import (
     load_session,
 )
 from .tools import Tool, ToolContext, default_tools, run_tool, system_prompt, tool_schemas
+from .ui import COLOR_MODES, UI, make_ui
+
+
+def _selected_width(value: str | None) -> int | None:
+    raw = value or os.environ.get("MICO_WIDTH")
+    if not raw:
+        return None
+    try:
+        width = int(raw)
+    except ValueError as error:
+        raise ConfigError(f"Некорректная ширина: {raw}") from error
+    if width <= 0:
+        raise ConfigError(f"Ширина должна быть больше нуля: {raw}")
+    return width
+
+
+def _model_name_for_header(profile: Profile) -> str:
+    try:
+        return resolve_model(profile)
+    except LLMError:
+        return profile.name if profile.model == "auto" else profile.model
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -38,6 +72,19 @@ def _build_parser() -> argparse.ArgumentParser:
         help="адрес llama-server, например http://127.0.0.1:8080/v1",
     )
     parser.add_argument("--model", help="имя модели или auto")
+    parser.add_argument("--theme", help="цветовая тема: terminal или line")
+    parser.add_argument(
+        "--color",
+        choices=COLOR_MODES,
+        default="auto",
+        help="цвет: auto, always или never",
+    )
+    parser.add_argument("--width", help="ширина рамки, например 100")
+    parser.add_argument(
+        "--no-timestamps",
+        action="store_true",
+        help="не показывать время сообщений",
+    )
     parser.add_argument(
         "-y", "--yes", action="store_true", help="подтверждать запись и bash без запроса"
     )
@@ -48,44 +95,48 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _print_answer(message: dict, usage: dict, verbose: bool) -> None:
+def _print_answer(
+    message: dict,
+    usage: dict,
+    verbose: bool,
+    ui: UI,
+    timestamp: str | None = None,
+) -> None:
     content = message.get("content")
     if isinstance(content, str) and content.strip():
-        print(content.strip())
+        ui.assistant(content.strip(), timestamp)
     elif message.get("tool_calls"):
-        print("[модель попросила инструмент, но не дала финального ответа]")
+        ui.assistant(
+            "[модель попросила инструмент, но не дала финального ответа]", timestamp
+        )
     else:
-        print("[пустой ответ]")
+        ui.assistant("[пустой ответ]", timestamp)
     if verbose and usage:
         prompt_tokens = usage.get("prompt_tokens")
         completion_tokens = usage.get("completion_tokens")
         if prompt_tokens is not None or completion_tokens is not None:
-            print(
-                f"[токены: вход {prompt_tokens or 0}, ответ {completion_tokens or 0}]",
-                file=sys.stderr,
+            ui.info(
+                f"[токены: вход {prompt_tokens or 0}, ответ {completion_tokens or 0}]"
             )
 
 
-def _print_stats(steps: int, tool_calls: int, reason: str) -> None:
-    print(
-        f"[шаги: {steps}, вызовы инструментов: {tool_calls}, причина: {reason}]",
-        file=sys.stderr,
-    )
+def _print_stats(steps: int, tool_calls: int, reason: str, ui: UI) -> None:
+    ui.stats(steps, tool_calls, reason)
 
 
-def _confirm_interactive(prompt: str) -> bool:
+def _confirm_interactive(prompt: str, ui: UI) -> bool:
     print(prompt, file=sys.stderr)
     try:
-        answer = input("Подтвердить? [y/N] ").strip().lower()
+        answer = input(ui.question("Подтвердить? [y/N] ")).strip().lower()
     except (EOFError, KeyboardInterrupt):
         print()
         return False
     return answer in {"y", "yes", "д", "да"}
 
 
-def _confirm_fixed(allowed: bool) -> Callable[[str], bool]:
+def _confirm_fixed(allowed: bool, ui: UI) -> Callable[[str], bool]:
     def confirm(prompt: str) -> bool:
-        print(prompt, file=sys.stderr)
+        ui.info(prompt)
         return allowed
 
     return confirm
@@ -125,8 +176,128 @@ def _read_line(prompt: str) -> str | None:
         return None
 
 
+def _read_escape(fd: int) -> str:
+    sequence = os.read(fd, 1).decode("utf-8", "ignore")
+    while sequence and sequence[-1] not in "ABCDEFGH~":
+        chunk = os.read(fd, 1)
+        if not chunk:
+            break
+        sequence += chunk.decode("utf-8", "ignore")
+    return sequence
+
+
+def _read_line_interactive(ui: UI, line_style: bool = False) -> str:
+    stream = ui.stream
+    fd = sys.stdin.fileno()
+    original = termios.tcgetattr(fd)
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    text = ""
+    position = 0
+    make_block = ui.line_prompt_block if line_style else ui.input_block
+    get_cursor = ui.line_prompt_cursor if line_style else ui.input_cursor
+    block = make_block(text)
+    previous = 0
+    previous_row = 0
+    row, column = get_cursor(text, position)
+    try:
+        tty.setcbreak(fd, termios.TCSANOW)
+        print(file=stream)
+        stream.write(ui.render_input(block, row, column, previous, previous_row))
+        stream.flush()
+        previous = len(block)
+        previous_row = row
+        while True:
+            raw = os.read(fd, 1)
+            if not raw:
+                raise EOFError
+            try:
+                char = decoder.decode(raw)
+            except UnicodeDecodeError:
+                continue
+            if not char:
+                continue
+            if char in "\r\n":
+                break
+            if char == "\x03":
+                raise KeyboardInterrupt
+            if char == "\x04":
+                if not text:
+                    raise EOFError
+                continue
+            if char in ("\x7f", "\b"):
+                if position > 0:
+                    position -= 1
+                    text = text[:position] + text[position + 1 :]
+            elif char == "\x01":
+                position = 0
+            elif char == "\x05":
+                position = len(text)
+            elif char == "\x1b":
+                sequence = _read_escape(fd)
+                if sequence == "[D":
+                    position = max(0, position - 1)
+                elif sequence == "[C":
+                    position = min(len(text), position + 1)
+                elif sequence in ("[H", "[1~"):
+                    position = 0
+                elif sequence in ("[F", "[4~"):
+                    position = len(text)
+                elif sequence == "[3~" and position < len(text):
+                    text = text[:position] + text[position + 1 :]
+            elif char.isprintable():
+                text = text[:position] + char + text[position:]
+                position += 1
+            block = make_block(text)
+            row, column = get_cursor(text, position)
+            stream.write(ui.render_input(block, row, column, previous, previous_row))
+            stream.flush()
+            previous = len(block)
+            previous_row = row
+    except (KeyboardInterrupt, EOFError):
+        stream.write(ui.clear_input(previous, previous_row) + "\r\n")
+        stream.flush()
+        raise
+    finally:
+        termios.tcsetattr(fd, termios.TCSANOW, original)
+    stream.write(ui.clear_input(previous, previous_row))
+    stream.flush()
+    return text
+
+
+def _read_line_for_ui(ui: UI) -> tuple[str | None, str | None]:
+    if sys.stdin.isatty() and ui.theme.style in {"box", "line"} and not ui.plain:
+        text = _read_line_interactive(ui, line_style=ui.theme.style == "line")
+        return text, datetime.datetime.now().strftime("%H:%M:%S")
+    return _read_line(ui.prompt()), None
+
+
 def _new_messages(workspace: Path) -> list[dict]:
     return [{"role": "system", "content": system_prompt(workspace)}]
+
+
+def _refresh_system(messages: list[dict], context: ToolContext) -> None:
+    notes: list[str] = []
+    paths = recent_paths(messages)
+    if paths:
+        notes.append(memory_note(paths))
+    query = ""
+    for message in reversed(messages):
+        if message.get("role") == "user":
+            content = message.get("content")
+            query = content if isinstance(content, str) else ""
+            break
+    if query:
+        found = retrieval_note(messages, query)
+        if found:
+            notes.append(found)
+    content = system_prompt(context.workspace)
+    if notes:
+        content += "\n\n" + "\n".join(notes)
+    prompt = {"role": "system", "content": content}
+    if messages and messages[0].get("role") == "system":
+        messages[0] = prompt
+    else:
+        messages.insert(0, prompt)
 
 
 def _ask(
@@ -135,9 +306,12 @@ def _ask(
     schemas: list[dict],
     context: ToolContext,
     registry: dict[str, Tool],
+    ui: UI,
 ) -> AgentResult:
+    _refresh_system(messages, context)
+
     def on_event(event: str) -> None:
-        print(f"[инструмент: {event}]", file=sys.stderr)
+        ui.tool(event)
 
     return run_agent(
         profile,
@@ -156,20 +330,29 @@ def _run_once(
     schemas: list[dict],
     context: ToolContext,
     registry: dict[str, Tool],
+    ui: UI,
 ) -> int:
     messages = _new_messages(workspace)
     messages.append({"role": "user", "content": prompt})
+    if not ui.plain:
+        print(file=ui.stream)
+        ui.user_message(prompt, datetime.datetime.now().strftime("%H:%M:%S"))
     try:
-        result = _ask(profile, messages, schemas, context, registry)
+        result = _ask(profile, messages, schemas, context, registry, ui)
     except KeyboardInterrupt:
-        print("\nПрервано.", file=sys.stderr)
+        ui.error("\nПрервано.")
         return 130
     except (AgentError, LLMError) as error:
-        print(f"Ошибка: {error}", file=sys.stderr)
+        ui.error(f"Ошибка: {error}")
         return 1
-    _print_answer({"content": result.answer}, result.usage, verbose)
+    timestamp = datetime.datetime.now().strftime("%H:%M:%S")
+    if not ui.plain:
+        print(file=ui.stream)
+        if ui.theme.style != "box":
+            print(ui.message_header("assistant", timestamp), file=ui.stream)
+    _print_answer({"content": result.answer}, result.usage, verbose, ui, timestamp)
     if verbose:
-        _print_stats(result.steps, result.tool_calls, result.reason)
+        _print_stats(result.steps, result.tool_calls, result.reason, ui)
     return 0
 
 
@@ -200,6 +383,7 @@ def _resume(
     workspace: Path,
     messages: list[dict],
     argument: str,
+    ui: UI,
 ) -> Session | None:
     sessions = [
         session
@@ -236,13 +420,33 @@ def _resume(
         check_workspace(chosen, workspace)
         loaded = load_session(chosen.path)
     except SessionError as error:
-        print(f"Ошибка: {error}", file=sys.stderr)
+        ui.error(f"Ошибка: {error}")
         return None
     messages[:] = loaded.messages
-    if not messages or messages[0].get("role") != "system":
-        messages.insert(0, {"role": "system", "content": system_prompt(workspace)})
+    prompt = {"role": "system", "content": system_prompt(workspace)}
+    if messages and messages[0].get("role") == "system":
+        messages[0] = prompt
+    else:
+        messages.insert(0, prompt)
     print(f"Загружена сессия {loaded.id}: {len(loaded.messages)} сообщений")
     return loaded
+
+
+def _print_help() -> None:
+    print(
+        "Команды:\n"
+        "  /exit, /quit     — выйти; сессия сохранена, продолжить: /resume <номер>\n"
+        "  /new             — начать новую сессию; старая остаётся на диске\n"
+        "  /resume [номер]  — показать сессии или загрузить выбранную\n"
+        "  /tokens          — оценка истории и расход последнего ответа\n"
+        "  /help            — эта справка"
+    )
+
+
+def _print_exit_hint(session: Session | None) -> None:
+    if session is None or not session.messages:
+        return
+    print(f"Сессия сохранена: {session.id}. Продолжить: /resume {session.id}")
 
 
 def _ensure_session(
@@ -251,16 +455,17 @@ def _ensure_session(
     workspace: Path,
     profile: Profile,
     verbose: bool,
+    ui: UI,
 ) -> Session | None:
     if session is not None:
         return session
     try:
         created = create_session(config.session_dir, workspace, profile)
     except SessionError as error:
-        print(f"Внимание: сессии недоступны: {error}", file=sys.stderr)
+        ui.error(f"Внимание: сессии недоступны: {error}")
         return None
     if verbose:
-        print(f"сессия: {created.id}", file=sys.stderr)
+        ui.info(f"сессия: {created.id}")
     return created
 
 
@@ -272,6 +477,7 @@ def _run_repl(
     schemas: list[dict],
     context: ToolContext,
     registry: dict[str, Tool],
+    ui: UI,
 ) -> int:
     terminal = _enable_utf8_input()
     if terminal is not None:
@@ -282,9 +488,14 @@ def _run_repl(
 
     while True:
         try:
-            text = _read_line("mico> ")
-        except (EOFError, KeyboardInterrupt):
+            text, input_timestamp = _read_line_for_ui(ui)
+        except KeyboardInterrupt:
             print()
+            ui.info("Ввод отменён. Для выхода используй /exit.")
+            continue
+        except EOFError:
+            print()
+            _print_exit_hint(session)
             return 0
         if text is None:
             continue
@@ -292,54 +503,77 @@ def _run_repl(
         if not text:
             continue
         if text in {"/exit", "/quit"}:
+            _print_exit_hint(session)
             return 0
         if text == "/help":
-            print("Команды: /exit, /quit, /help, /new, /resume [номер], /tokens")
+            _print_help()
             continue
         if text == "/new":
             messages[:] = _new_messages(workspace)
+            last_usage = {}
             try:
                 session = create_session(config.session_dir, workspace, profile)
                 print(f"Новая сессия: {session.id}")
             except SessionError as error:
-                print(f"Ошибка: {error}", file=sys.stderr)
+                ui.error(f"Ошибка: {error}")
                 session = None
             continue
         if text == "/resume" or text.startswith("/resume "):
             argument = text[len("/resume") :].strip()
-            loaded = _resume(config, workspace, messages, argument)
+            loaded = _resume(config, workspace, messages, argument, ui)
             if loaded is not None:
                 session = loaded
+                last_usage = {}
             continue
         if text == "/tokens":
             _tokens(messages, last_usage, profile)
             continue
 
-        session = _ensure_session(session, config, workspace, profile, verbose)
+        session = _ensure_session(session, config, workspace, profile, verbose, ui)
         start = len(messages)
         messages.append({"role": "user", "content": text})
+        if not ui.plain:
+            if input_timestamp is None:
+                print(file=ui.stream)
+            ui.user_message(
+                text,
+                input_timestamp or datetime.datetime.now().strftime("%H:%M:%S"),
+            )
         result = None
         try:
-            result = _ask(profile, messages, schemas, context, registry)
+            result = _ask(profile, messages, schemas, context, registry, ui)
         except KeyboardInterrupt:
-            print("\nПрервано.", file=sys.stderr)
+            del messages[start:]
+            ui.error("\nХод прерван и не сохранён; предыдущая история сохранена.")
         except (AgentError, LLMError) as error:
-            print(f"Ошибка: {error}", file=sys.stderr)
+            ui.error(f"Ошибка: {error}")
         finally:
             _persist(session, messages, start)
         if result is None:
             continue
         last_usage = result.usage
-        _print_answer({"content": result.answer}, result.usage, verbose)
+        timestamp = datetime.datetime.now().strftime("%H:%M:%S")
+        if not ui.plain:
+            print(file=ui.stream)
+            if ui.theme.style != "box":
+                print(ui.message_header("assistant", timestamp), file=ui.stream)
+        _print_answer({"content": result.answer}, result.usage, verbose, ui, timestamp)
         if verbose:
-            _print_stats(result.steps, result.tool_calls, result.reason)
+            _print_stats(result.steps, result.tool_calls, result.reason, ui)
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
     try:
+        width = _selected_width(args.width)
+    except ConfigError as error:
+        print(f"Ошибка: {error}", file=sys.stderr)
+        return 2
+    ui = make_ui(width=width)
+    try:
         config = load_config(Path(args.config) if args.config else None)
+        theme_name = select_theme(config, args.theme)
         profile = select_profile(
             config,
             name=args.profile,
@@ -347,11 +581,15 @@ def main(argv: list[str] | None = None) -> int:
             model=args.model,
         )
     except ConfigError as error:
-        print(f"Ошибка конфига: {error}", file=sys.stderr)
+        ui.error(f"Ошибка конфига: {error}")
         return 2
+    header_model = _model_name_for_header(profile)
+    ui = make_ui(theme_name, args.color, width=width)
+    if args.no_timestamps or os.environ.get("MICO_TIMESTAMPS") == "0":
+        ui.theme = replace(ui.theme, show_timestamps=False)
     workspace = Path(args.cwd).expanduser().resolve()
     if not workspace.is_dir():
-        print(f"Ошибка: папка не найдена: {workspace}", file=sys.stderr)
+        ui.error(f"Ошибка: папка не найдена: {workspace}")
         return 2
     if args.verbose:
         print(f"профиль: {profile.name}", file=sys.stderr)
@@ -366,16 +604,35 @@ def main(argv: list[str] | None = None) -> int:
     registry = default_tools()
     schemas = tool_schemas(registry)
     if args.prompt is not None:
-        confirm = _confirm_fixed(args.yes)
+        ui.app_header(header_model)
+        confirm = _confirm_fixed(args.yes, ui)
     else:
-        confirm = _confirm_interactive
+
+        def confirm(prompt: str) -> bool:
+            return _confirm_interactive(prompt, ui)
+
     tool_context = ToolContext(workspace=workspace, confirm=confirm)
     if args.prompt is not None:
         return _run_once(
-            profile, args.prompt, args.verbose, workspace, schemas, tool_context, registry
+            profile,
+            args.prompt,
+            args.verbose,
+            workspace,
+            schemas,
+            tool_context,
+            registry,
+            ui,
         )
+    ui.app_header(header_model)
     return _run_repl(
-        profile, config, workspace, args.verbose, schemas, tool_context, registry
+        profile,
+        config,
+        workspace,
+        args.verbose,
+        schemas,
+        tool_context,
+        registry,
+        ui,
     )
 
 
