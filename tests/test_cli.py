@@ -17,6 +17,7 @@ from mico.__main__ import (
     _ask,
     _enable_utf8_input,
     _model_name_for_header,
+    _normalize_paste,
     _print_answer,
     _read_line,
     _read_line_interactive,
@@ -137,6 +138,20 @@ class TestTerminalInput(unittest.TestCase):
 
 
 class TestLineInteractiveInput(unittest.TestCase):
+    def test_paste_is_read_as_one_multiline_text(self):
+        output = io.StringIO()
+        ui = UI(get_theme("terminal"), color=False, stream=output, width=40)
+        text, _ = self._read_from_pty(
+            ui, False, b"\x1b[200~def f():\n    return 1\n\x1b[201~"
+        )
+        self.assertEqual(text, "def f():\n    return 1\n")
+
+    def test_backspace_inside_paste_is_literal(self):
+        output = io.StringIO()
+        ui = UI(get_theme("terminal"), color=False, stream=output, width=40)
+        text, _ = self._read_from_pty(ui, False, b"\x1b[200~ab\x7fc\x1b[201~")
+        self.assertEqual(text, "abc")
+
     def _read_from_pty(self, ui, line_style: bool, text: bytes) -> tuple[str, str]:
         master, slave = pty.openpty()
         ready = threading.Event()
@@ -197,6 +212,15 @@ class TestLineInteractiveInput(unittest.TestCase):
         self.assertIn("│ › abcdefghijklmn", rendered)
         self.assertIn("│   opq", rendered)
         self.assertIn("\x1b[2K", rendered)
+
+
+class TestNormalizePaste(unittest.TestCase):
+    def test_newlines_are_unified(self):
+        self.assertEqual(_normalize_paste("a\r\nb\rc"), "a\nb\nc")
+
+    def test_tabs_expand_and_controls_drop(self):
+        self.assertEqual(_normalize_paste("a\tb"), "a   b")
+        self.assertEqual(_normalize_paste("a\x03b\x00c"), "abc")
 
 
 class TestReplInterrupt(unittest.TestCase):

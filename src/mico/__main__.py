@@ -186,6 +186,30 @@ def _read_escape(fd: int) -> str:
     return sequence
 
 
+def _normalize_paste(text: str) -> str:
+    text = text.replace("\r\n", "\n").replace("\r", "\n").expandtabs(4)
+    return "".join(char for char in text if char == "\n" or char.isprintable())
+
+
+def _read_paste(fd: int, decoder: codecs.IncrementalDecoder) -> str:
+    marker = "\x1b[201~"
+    parts: list[str] = []
+    tail = ""
+    while True:
+        raw = os.read(fd, 1)
+        if not raw:
+            break
+        char = decoder.decode(raw)
+        if not char:
+            continue
+        parts.append(char)
+        tail = (tail + char)[-len(marker) :]
+        if tail == marker:
+            del parts[-len(marker) :]
+            break
+    return _normalize_paste("".join(parts))
+
+
 def _read_line_interactive(ui: UI, line_style: bool = False) -> str:
     stream = ui.stream
     fd = sys.stdin.fileno()
@@ -201,6 +225,7 @@ def _read_line_interactive(ui: UI, line_style: bool = False) -> str:
     row, column = get_cursor(text, position)
     try:
         tty.setcbreak(fd, termios.TCSANOW)
+        stream.write("\x1b[?2004h")
         print(file=stream)
         stream.write(ui.render_input(block, row, column, previous, previous_row))
         stream.flush()
@@ -234,7 +259,11 @@ def _read_line_interactive(ui: UI, line_style: bool = False) -> str:
                 position = len(text)
             elif char == "\x1b":
                 sequence = _read_escape(fd)
-                if sequence == "[D":
+                if sequence == "[200~":
+                    pasted = _read_paste(fd, decoder)
+                    text = text[:position] + pasted + text[position:]
+                    position += len(pasted)
+                elif sequence == "[D":
                     position = max(0, position - 1)
                 elif sequence == "[C":
                     position = min(len(text), position + 1)
@@ -258,6 +287,8 @@ def _read_line_interactive(ui: UI, line_style: bool = False) -> str:
         stream.flush()
         raise
     finally:
+        stream.write("\x1b[?2004l")
+        stream.flush()
         termios.tcsetattr(fd, termios.TCSANOW, original)
     stream.write(ui.clear_input(previous, previous_row))
     stream.flush()

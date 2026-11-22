@@ -10,11 +10,11 @@
 
 ```bash
 HSA_OVERRIDE_GFX_VERSION=10.3.0 llama-server \
-  --model /home/max/models/qwen3.5-9b/Qwen3.5-9B-Q4_K_M.gguf \
+  --model /home/max/models/qwen3-coder-30b/Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf \
   --host 127.0.0.1 --port 8080 \
   --ctx-size 16384 --parallel 1 --n-gpu-layers 99 \
-  --flash-attn auto --jinja --reasoning off --metrics \
-  -ctk q8_0 -ctv q8_0
+  --cpu-moe --cache-type-k q8_0 --cache-type-v q8_0 \
+  --flash-attn auto --jinja --reasoning off --metrics
 ```
 
 Разработка:
@@ -42,16 +42,31 @@ nix run . -- -p "привет"
 ## Использование
 
 - `python -m mico -p "вопрос"` — один запрос и выход.
-- `python -m mico` — REPL. Команды: `/help`, `/new`, `/resume [номер]`, `/tokens`, `/exit`.
+- `python -m mico` — REPL. Команды — в таблице ниже.
 - `--profile`, `--base-url`, `--model` — выбор модели и сервера.
 - `--theme terminal|line` — цветовая тема (по умолчанию `terminal`).
 - `--color auto|always|never` — режим цвета (по умолчанию `auto`).
 - `--width N` — ширина рамки, если терминал сообщает её неверно.
+- `--no-timestamps` — не показывать время сообщений.
 - `-y`, `--yes` — подтверждать запись файлов и `bash` без запроса.
 - `--verbose` — показывать настройки, токены и шаги агента.
 
+Команды REPL:
+
+| Команда | Что делает |
+|---|---|
+| `/help` | Показывает справку |
+| `/new` | Начинает новую сессию; старую сохраняет |
+| `/resume` | Показывает список сессий этой папки |
+| `/resume 2` или `/resume <id>` | Загружает сессию по номеру или ID |
+| `/tokens` | Оценка истории и расход токенов последнего ответа |
+| `/exit` или `/quit` | Выход; для сохранённой сессии показывает команду продолжения |
+
 В REPL запись файла и запуск команды всегда спрашивают подтверждение `y/N`.
 В режиме `-p` без `--yes` такие действия отклоняются.
+
+`Ctrl-C` во время ответа отменяет текущий ход: он не сохраняется в истории.
+`Ctrl-C` на вводе отменяет только ввод. Выход — через `/exit` или `Ctrl-D`.
 
 ## Настройки
 
@@ -61,7 +76,7 @@ nix run . -- -p "привет"
 
 ```json
 {
-  "default_profile": "qwen35-9b",
+  "default_profile": "qwen3-coder-30b",
   "theme": "terminal",
   "profiles": {
     "qwen35-9b": {
@@ -76,7 +91,8 @@ nix run . -- -p "привет"
 ```
 
 Переменные окружения: `MICO_CONFIG`, `MICO_PROFILE`, `MICO_BASE_URL`,
-`MICO_MODEL`, `MICO_THEME`, `MICO_WIDTH`, `NO_COLOR`.
+`MICO_MODEL`, `MICO_THEME`, `MICO_WIDTH`, `MICO_TIMESTAMPS=0` (без времени),
+`NO_COLOR`.
 Сессии пишутся в `$XDG_STATE_HOME/mico/sessions` (по умолчанию `~/.local/state/mico/sessions`).
 
 ## Инструменты
@@ -96,7 +112,8 @@ nix run . -- -p "привет"
 mico запоминает точные пути недавно прочитанных и записанных файлов и
 подставляет короткую выдержку из более ранней истории по словам запроса.
 Это без векторной базы и эмбеддингов: только точные пути и лексическое
-совпадение. Старые обмены при этом не удаляются из сессии.
+совпадение. Старые обмены при этом не удаляются из сессии — их можно
+найти и вручную через `grep` по папке сессий.
 
 ## Темы и цвет
 

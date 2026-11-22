@@ -285,6 +285,26 @@ class TestUI(unittest.TestCase):
         self.assertEqual(input_cursor("abc", 1, 10), (0, 5))
         self.assertEqual(input_cursor("abcdefgh", 8, 10), (1, 8))
 
+    def test_input_chunks_wrap_on_words(self):
+        self.assertEqual(input_chunks("привет мир", 12), ["привет", "мир"])
+        self.assertEqual(input_chunks("abcdefgh", 10), ["abcd", "efgh"])
+
+    def test_input_chunks_keep_newlines(self):
+        self.assertEqual(input_chunks("a\nb", 10), ["a", "b"])
+        self.assertEqual(input_chunks("a\n", 10), ["a", ""])
+
+    def test_input_cursor_across_word_wrap(self):
+        self.assertEqual(input_cursor("привет мир", 6, 12), (0, 10))
+        self.assertEqual(input_cursor("привет мир", 7, 12), (1, 4))
+        self.assertEqual(input_cursor("привет мир", 10, 12), (1, 7))
+
+    def test_line_prompt_wraps_words(self):
+        ui = UI(get_theme("line"), color=False, width=20)
+        block = ui.line_prompt_block("привет мир привет мир")
+        self.assertEqual(len(block), 2)
+        self.assertTrue(block[0].startswith("▌ › привет мир"))
+        self.assertTrue(block[1].startswith("▌   привет мир"))
+
     def test_input_lines_and_render(self):
         ui = UI(get_theme("terminal"), color=False, stream=io.StringIO(), width=30)
         lines = ui.input_lines("а" * 48)

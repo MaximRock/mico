@@ -7,7 +7,7 @@ from pathlib import Path
 
 from .themes import DEFAULT_THEME, ThemeError, get_theme
 
-DEFAULT_PROFILE = "qwen35-9b"
+DEFAULT_PROFILE = "qwen3-coder-30b"
 DEFAULT_BASE_URL = "http://127.0.0.1:8080/v1"
 DEFAULT_TEMPLATE_KWARGS = {"enable_thinking": False}
 
@@ -33,9 +33,7 @@ class Profile:
     temperature: float = 0.3
     timeout_connect: float = 10.0
     timeout_read: float = 600.0
-    template_kwargs: dict = field(
-        default_factory=lambda: dict(DEFAULT_TEMPLATE_KWARGS)
-    )
+    template_kwargs: dict = field(default_factory=lambda: dict(DEFAULT_TEMPLATE_KWARGS))
 
 
 @dataclass(frozen=True)
@@ -115,7 +113,9 @@ def _profile_from_dict(name: str, raw: object, base: Profile) -> Profile:
     for key, value in raw.items():
         if key in _STRING_FIELDS:
             if not isinstance(value, str) or not value.strip():
-                raise ConfigError(f"Профиль «{name}»: {key} должен быть непустой строкой")
+                raise ConfigError(
+                    f"Профиль «{name}»: {key} должен быть непустой строкой"
+                )
             values[key] = value.strip()
         elif key in _INT_FIELDS:
             if isinstance(value, bool) or not isinstance(value, int):
@@ -127,7 +127,9 @@ def _profile_from_dict(name: str, raw: object, base: Profile) -> Profile:
             values[key] = float(value)
         elif key == "template_kwargs":
             if not isinstance(value, dict):
-                raise ConfigError(f"Профиль «{name}»: template_kwargs должен быть объектом")
+                raise ConfigError(
+                    f"Профиль «{name}»: template_kwargs должен быть объектом"
+                )
             merged = dict(base.template_kwargs)
             merged.update(value)
             values[key] = merged
@@ -164,14 +166,18 @@ def load_config(path: Path | None = None) -> Config:
             raise ConfigError(f"Конфиг {source}: profiles должен быть объектом")
         for name, raw in raw_profiles.items():
             if not isinstance(name, str) or not name.strip():
-                raise ConfigError(f"Конфиг {source}: имя профиля должно быть непустой строкой")
+                raise ConfigError(
+                    f"Конфиг {source}: имя профиля должно быть непустой строкой"
+                )
             name = name.strip()
             base = profiles.get(name, Profile(name=name))
             profiles[name] = _profile_from_dict(name, raw, base)
         if "default_profile" in data:
             default_profile = data["default_profile"]
             if not isinstance(default_profile, str) or not default_profile:
-                raise ConfigError(f"Конфиг {source}: default_profile должен быть строкой")
+                raise ConfigError(
+                    f"Конфиг {source}: default_profile должен быть строкой"
+                )
             if default_profile not in profiles:
                 raise ConfigError(
                     f"Конфиг {source}: профиль по умолчанию не найден: {default_profile}"
@@ -184,7 +190,9 @@ def load_config(path: Path | None = None) -> Config:
         if "theme" in data:
             theme = data["theme"]
             if not isinstance(theme, str) or not theme.strip():
-                raise ConfigError(f"Конфиг {source}: theme должен быть непустой строкой")
+                raise ConfigError(
+                    f"Конфиг {source}: theme должен быть непустой строкой"
+                )
             theme = theme.strip()
             try:
                 get_theme(theme)

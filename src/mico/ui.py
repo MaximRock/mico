@@ -156,36 +156,61 @@ def detect_truecolor(env: Mapping[str, str] | None = None) -> bool:
     )
 
 
+def _wrap_line(line: str, width: int, offset: int) -> list[tuple[int, str]]:
+    chunks: list[tuple[int, str]] = []
+    start = 0
+    while len(line) - start > width:
+        window = line[start : start + width + 1]
+        cut = window.rfind(" ")
+        if cut > 0:
+            chunks.append((offset + start, line[start : start + cut]))
+            start += cut + 1
+        else:
+            chunks.append((offset + start, line[start : start + width]))
+            start += width
+    chunks.append((offset + start, line[start:]))
+    return chunks
+
+
+def _wrap_chunks(text: str, width: int) -> list[tuple[int, str]]:
+    width = max(1, width)
+    chunks: list[tuple[int, str]] = []
+    offset = 0
+    for line in text.split("\n"):
+        chunks.extend(_wrap_line(line, width, offset))
+        offset += len(line) + 1
+    return chunks or [(0, "")]
+
+
+def _chunk_cursor(
+    chunks: list[tuple[int, str]], pos: int, pad: int
+) -> tuple[int, int]:
+    pos = max(0, pos)
+    for index, (start, chunk) in enumerate(chunks):
+        if pos <= start + len(chunk):
+            return index, pad + max(0, min(len(chunk), pos - start))
+    chunk = chunks[-1][1]
+    return len(chunks) - 1, pad + len(chunk)
+
+
 def input_chunks(text: str, width: int) -> list[str]:
     inner = max(1, width - 6)
-    chunks = [text[index : index + inner] for index in range(0, len(text), inner)]
-    return chunks or [""]
+    return [chunk for _, chunk in _wrap_chunks(text, inner)]
 
 
 def input_cursor(text: str, pos: int, width: int) -> tuple[int, int]:
     inner = max(1, width - 6)
-    chunks = input_chunks(text, width)
-    row, column = divmod(max(0, pos), inner)
-    if row >= len(chunks):
-        row = len(chunks) - 1
-        column = len(chunks[-1])
-    return row, 4 + column
+    return _chunk_cursor(_wrap_chunks(text, inner), pos, 4)
 
 
 def line_input_chunks(text: str, width: int) -> list[str]:
     inner = max(1, width - 4)
-    chunks = [text[index : index + inner] for index in range(0, len(text), inner)]
-    return chunks or [""]
+    return [chunk for _, chunk in _wrap_chunks(text, inner)]
 
 
 def line_input_cursor(text: str, pos: int, width: int) -> tuple[int, int]:
     inner = max(1, width - 4)
-    chunks = line_input_chunks(text, width)
-    row, column = divmod(max(0, pos), inner)
-    if row >= len(chunks):
-        row = len(chunks) - 1
-        column = len(chunks[-1])
-    return row, 4 + column
+    return _chunk_cursor(_wrap_chunks(text, inner), pos, 4)
 
 
 def wrap_text(text: str, width: int) -> list[str]:
