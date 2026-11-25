@@ -152,7 +152,9 @@ class TestLineInteractiveInput(unittest.TestCase):
         text, _ = self._read_from_pty(ui, False, b"\x1b[200~ab\x7fc\x1b[201~")
         self.assertEqual(text, "abc")
 
-    def _read_from_pty(self, ui, line_style: bool, text: bytes) -> tuple[str, str]:
+    def _read_from_pty(
+        self, ui, line_style: bool, text: bytes, mode: str | None = None
+    ) -> tuple[str, str]:
         master, slave = pty.openpty()
         ready = threading.Event()
         result: list[str] = []
@@ -170,7 +172,9 @@ class TestLineInteractiveInput(unittest.TestCase):
             ready.set()
 
         def read_input() -> None:
-            result.append(_read_line_interactive(ui, line_style=line_style))
+            result.append(
+                _read_line_interactive(ui, line_style=line_style, mode=mode)
+            )
 
         try:
             with patch("mico.__main__.sys.stdin", Stdin()), patch(
@@ -202,6 +206,23 @@ class TestLineInteractiveInput(unittest.TestCase):
         self.assertIn("▌ › abcdefghijklmnop", rendered)
         self.assertIn("▌   q", rendered)
         self.assertIn("\x1b[2K", rendered)
+
+    def test_mode_label_renders_in_terminal_input(self):
+        output = io.StringIO()
+        ui = UI(get_theme("terminal"), color=False, stream=output, width=40)
+        text, rendered = self._read_from_pty(
+            ui, False, "привет".encode(), mode="build"
+        )
+        self.assertEqual(text, "привет")
+        self.assertIn("│ build › ", rendered)
+        self.assertIn("│ build › привет", rendered)
+
+    def test_mode_label_renders_in_line_input(self):
+        output = io.StringIO()
+        ui = UI(get_theme("line"), color=False, stream=output, width=30)
+        text, rendered = self._read_from_pty(ui, True, b"abc", mode="plan")
+        self.assertEqual(text, "abc")
+        self.assertIn("▌ plan › abc", rendered)
 
     def test_boxed_input_is_redrawn_and_cleared(self):
         output = io.StringIO()
@@ -268,7 +289,8 @@ class TestReplInterrupt(unittest.TestCase):
                 raise KeyboardInterrupt
 
             with patch("mico.__main__._enable_utf8_input", return_value=None), patch(
-                "mico.__main__._read_line_for_ui", side_effect=lambda ui: next(read_inputs)
+                "mico.__main__._read_line_for_ui",
+                side_effect=lambda *args: next(read_inputs),
             ), patch("mico.__main__._ask", side_effect=fake_ask), redirect_stdout(io.StringIO()):
                 result = _run_repl(
                     profile,
@@ -333,8 +355,9 @@ class TestReplInterrupt(unittest.TestCase):
             self.assertIn("Ввод отменён", errors.getvalue())
 
 class TestReplCommands(unittest.TestCase):
-    def _run(self, config, profile, workspace, ui, inputs, ask):
+    def _run(self, config, profile, workspace, ui, inputs, ask, context=None):
         output = io.StringIO()
+        tool_context = context or ToolContext(workspace)
         with patch("mico.__main__._enable_utf8_input", return_value=None), patch(
             "mico.__main__._read_line_for_ui", side_effect=inputs
         ), patch("mico.__main__._ask", side_effect=ask), redirect_stdout(output):
@@ -344,8 +367,8 @@ class TestReplCommands(unittest.TestCase):
                 workspace,
                 False,
                 [],
-                ToolContext(workspace),
-                {},
+                tool_context,
+                default_tools(tool_context.mode),
                 ui,
             )
         return result, output.getvalue()
@@ -467,6 +490,48 @@ class TestReplCommands(unittest.TestCase):
 
             self.assertEqual(result, 0)
             self.assertIn("Сессий для этой папки нет.", output)
+
+    def test_mode_switches_tools_and_system_prompt(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            config, profile, ui = self._setup(workspace)
+            seen: list[tuple[str, list[str], str]] = []
+
+            def ask(profile, messages, schemas, context, registry, ui):
+                seen.append(
+                    (context.mode, sorted(registry), messages[0]["content"])
+                )
+                messages.append({"role": "assistant", "content": "ответ"})
+                return AgentResult(messages, "ответ", 1, 0, {}, "final")
+
+            result, output = self._run(
+                config,
+                profile,
+                workspace,
+                ui,
+                [
+                    ("/mode", None),
+                    ("первый", None),
+                    ("/mode build", None),
+                    ("второй", None),
+                    ("/mode nope", None),
+                    ("/exit", None),
+                ],
+                ask,
+                ToolContext(workspace, mode="plan"),
+            )
+
+            self.assertEqual(result, 0)
+            self.assertIn("Режим: plan", output)
+            self.assertIn("Режим: build", output)
+            self.assertEqual(len(seen), 2)
+            self.assertEqual(seen[0][0], "plan")
+            self.assertEqual(seen[0][1], ["grep", "list_files", "read_file"])
+            self.assertIn("режиме plan", seen[0][2])
+            self.assertEqual(seen[1][0], "build")
+            self.assertIn("write_file", seen[1][1])
+            self.assertIn("bash", seen[1][1])
+            self.assertIn("режиме build", seen[1][2])
 
 
 class TestAskMemory(unittest.TestCase):

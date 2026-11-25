@@ -15,10 +15,12 @@ from typing import Callable
 from . import __version__
 from .agent import AgentError, AgentResult, run_agent
 from .config import (
+    MODES,
     Config,
     ConfigError,
     Profile,
     load_config,
+    select_mode,
     select_profile,
     select_theme,
 )
@@ -73,6 +75,11 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--model", help="имя модели или auto")
     parser.add_argument("--theme", help="цветовая тема: terminal или line")
+    parser.add_argument(
+        "--mode",
+        choices=MODES,
+        help="режим: plan — объяснения и план, build — выполнение",
+    )
     parser.add_argument(
         "--color",
         choices=COLOR_MODES,
@@ -210,15 +217,21 @@ def _read_paste(fd: int, decoder: codecs.IncrementalDecoder) -> str:
     return _normalize_paste("".join(parts))
 
 
-def _read_line_interactive(ui: UI, line_style: bool = False) -> str:
+def _read_line_interactive(
+    ui: UI, line_style: bool = False, mode: str | None = None
+) -> str:
     stream = ui.stream
     fd = sys.stdin.fileno()
     original = termios.tcgetattr(fd)
     decoder = codecs.getincrementaldecoder("utf-8")()
     text = ""
     position = 0
-    make_block = ui.line_prompt_block if line_style else ui.input_block
-    get_cursor = ui.line_prompt_cursor if line_style else ui.input_cursor
+    if line_style:
+        make_block = lambda text: ui.line_prompt_block(text, mode)
+        get_cursor = lambda text, position: ui.line_prompt_cursor(text, position, mode)
+    else:
+        make_block = lambda text: ui.input_block(text, mode)
+        get_cursor = lambda text, position: ui.input_cursor(text, position, mode)
     block = make_block(text)
     previous = 0
     previous_row = 0
@@ -295,15 +308,24 @@ def _read_line_interactive(ui: UI, line_style: bool = False) -> str:
     return text
 
 
-def _read_line_for_ui(ui: UI) -> tuple[str | None, str | None]:
+def _read_line_for_ui(
+    ui: UI, mode: str | None = None
+) -> tuple[str | None, str | None]:
     if sys.stdin.isatty() and ui.theme.style in {"box", "line"} and not ui.plain:
-        text = _read_line_interactive(ui, line_style=ui.theme.style == "line")
+        text = _read_line_interactive(
+            ui, line_style=ui.theme.style == "line", mode=mode
+        )
         return text, datetime.datetime.now().strftime("%H:%M:%S")
-    return _read_line(ui.prompt()), None
+    return _read_line(ui.prompt(mode)), None
 
 
-def _new_messages(workspace: Path) -> list[dict]:
-    return [{"role": "system", "content": system_prompt(workspace)}]
+def _new_messages(context: ToolContext) -> list[dict]:
+    return [
+        {
+            "role": "system",
+            "content": system_prompt(context.workspace, context.mode),
+        }
+    ]
 
 
 def _refresh_system(messages: list[dict], context: ToolContext) -> None:
@@ -321,7 +343,7 @@ def _refresh_system(messages: list[dict], context: ToolContext) -> None:
         found = retrieval_note(messages, query)
         if found:
             notes.append(found)
-    content = system_prompt(context.workspace)
+    content = system_prompt(context.workspace, context.mode)
     if notes:
         content += "\n\n" + "\n".join(notes)
     prompt = {"role": "system", "content": content}
@@ -363,7 +385,7 @@ def _run_once(
     registry: dict[str, Tool],
     ui: UI,
 ) -> int:
-    messages = _new_messages(workspace)
+    messages = _new_messages(context)
     messages.append({"role": "user", "content": prompt})
     if not ui.plain:
         print(file=ui.stream)
@@ -411,11 +433,12 @@ def _tokens(messages: list[dict], usage: dict, profile: Profile) -> None:
 
 def _resume(
     config: Config,
-    workspace: Path,
+    context: ToolContext,
     messages: list[dict],
     argument: str,
     ui: UI,
 ) -> Session | None:
+    workspace = context.workspace
     sessions = [
         session
         for session in list_sessions(config.session_dir)
@@ -454,7 +477,10 @@ def _resume(
         ui.error(f"Ошибка: {error}")
         return None
     messages[:] = loaded.messages
-    prompt = {"role": "system", "content": system_prompt(workspace)}
+    prompt = {
+        "role": "system",
+        "content": system_prompt(workspace, context.mode),
+    }
     if messages and messages[0].get("role") == "system":
         messages[0] = prompt
     else:
@@ -469,6 +495,7 @@ def _print_help() -> None:
         "  /exit, /quit     — выйти; сессия сохранена, продолжить: /resume <номер>\n"
         "  /new             — начать новую сессию; старая остаётся на диске\n"
         "  /resume [номер]  — показать сессии или загрузить выбранную\n"
+        "  /mode [plan|build] — показать или переключить режим\n"
         "  /tokens          — оценка истории и расход последнего ответа\n"
         "  /help            — эта справка"
     )
@@ -513,13 +540,15 @@ def _run_repl(
     terminal = _enable_utf8_input()
     if terminal is not None:
         atexit.register(_restore_terminal, terminal)
-    messages: list[dict] = _new_messages(workspace)
+    messages: list[dict] = _new_messages(context)
     session: Session | None = None
     last_usage: dict = {}
+    other_mode = "build" if context.mode == "plan" else "plan"
+    ui.info(f"Режим: {context.mode}. Переключить: /mode {other_mode}")
 
     while True:
         try:
-            text, input_timestamp = _read_line_for_ui(ui)
+            text, input_timestamp = _read_line_for_ui(ui, context.mode)
         except KeyboardInterrupt:
             print()
             ui.info("Ввод отменён. Для выхода используй /exit.")
@@ -540,7 +569,7 @@ def _run_repl(
             _print_help()
             continue
         if text == "/new":
-            messages[:] = _new_messages(workspace)
+            messages[:] = _new_messages(context)
             last_usage = {}
             try:
                 session = create_session(config.session_dir, workspace, profile)
@@ -551,10 +580,30 @@ def _run_repl(
             continue
         if text == "/resume" or text.startswith("/resume "):
             argument = text[len("/resume") :].strip()
-            loaded = _resume(config, workspace, messages, argument, ui)
+            loaded = _resume(config, context, messages, argument, ui)
             if loaded is not None:
                 session = loaded
                 last_usage = {}
+            continue
+        if text == "/mode" or text.startswith("/mode "):
+            argument = text[len("/mode") :].strip()
+            if not argument:
+                print(
+                    f"Режим: {context.mode}. "
+                    f"Переключить: /mode plan или /mode build"
+                )
+                continue
+            if argument not in MODES:
+                ui.error(
+                    f"Неизвестный режим «{argument}». "
+                    f"Доступны: {', '.join(MODES)}"
+                )
+                continue
+            context = replace(context, mode=argument)
+            registry = default_tools(argument)
+            schemas = tool_schemas(registry)
+            _refresh_system(messages, context)
+            print(f"Режим: {argument}")
             continue
         if text == "/tokens":
             _tokens(messages, last_usage, profile)
@@ -605,6 +654,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         config = load_config(Path(args.config) if args.config else None)
         theme_name = select_theme(config, args.theme)
+        mode = select_mode(config, args.mode)
         profile = select_profile(
             config,
             name=args.profile,
@@ -624,6 +674,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if args.verbose:
         print(f"профиль: {profile.name}", file=sys.stderr)
+        print(f"режим:   {mode}", file=sys.stderr)
         print(f"сервер:  {profile.base_url}", file=sys.stderr)
         print(f"модель:  {profile.model}", file=sys.stderr)
         print(
@@ -632,7 +683,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(f"папка:   {workspace}", file=sys.stderr)
         print(f"конфиг:  {config.source or 'встроенный'}", file=sys.stderr)
-    registry = default_tools()
+    registry = default_tools(mode)
     schemas = tool_schemas(registry)
     if args.prompt is not None:
         ui.app_header(header_model)
@@ -642,7 +693,7 @@ def main(argv: list[str] | None = None) -> int:
         def confirm(prompt: str) -> bool:
             return _confirm_interactive(prompt, ui)
 
-    tool_context = ToolContext(workspace=workspace, confirm=confirm)
+    tool_context = ToolContext(workspace=workspace, confirm=confirm, mode=mode)
     if args.prompt is not None:
         return _run_once(
             profile,

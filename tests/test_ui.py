@@ -305,6 +305,56 @@ class TestUI(unittest.TestCase):
         self.assertTrue(block[0].startswith("▌ › привет мир"))
         self.assertTrue(block[1].startswith("▌   привет мир"))
 
+    def test_input_lines_show_mode_label(self):
+        ui = UI(get_theme("terminal"), color=False, stream=io.StringIO(), width=30)
+        build = ui.input_lines("привет", mode="build")
+        self.assertTrue(build[0].startswith("│ build › привет"))
+        plan = ui.input_lines("привет", mode="plan")
+        self.assertTrue(plan[0].startswith("│ plan › привет"))
+
+    def test_input_lines_mode_colors(self):
+        ui = UI(
+            get_theme("terminal"),
+            color=True,
+            truecolor=True,
+            stream=io.StringIO(),
+            width=30,
+        )
+        build = ui.input_lines("привет", mode="build")
+        self.assertIn(ansi_color("#c084fc"), build[0])
+        self.assertIn(ansi_color("#7c3aed"), build[0])
+        plan = ui.input_lines("привет", mode="plan")
+        self.assertIn(ansi_color("#60a5fa"), plan[0])
+        self.assertIn(ansi_color("#2b6cb0"), plan[0])
+
+    def test_input_lines_mode_placeholder_and_pad(self):
+        ui = UI(get_theme("terminal"), color=False, stream=io.StringIO(), width=30)
+        empty = ui.input_lines("", mode="build")
+        self.assertTrue(empty[0].startswith("│ build › Введите"))
+        self.assertTrue(all(line.endswith(" │") for line in empty))
+        long = ui.input_lines("а" * 30, mode="build")
+        self.assertEqual(len(long), 2)
+        self.assertTrue(long[1].startswith("│" + " " * 9))
+        self.assertTrue(all(len(line) == 30 for line in long))
+
+    def test_input_cursor_with_mode_pad(self):
+        ui = UI(get_theme("terminal"), color=False, stream=io.StringIO(), width=30)
+        self.assertEqual(ui.input_cursor("привет", 6, "build"), (1, 16))
+        self.assertEqual(ui.input_cursor("привет", 6, "plan"), (1, 15))
+        self.assertEqual(ui.input_cursor("привет", 6), (1, 10))
+
+    def test_line_prompt_block_mode(self):
+        ui = UI(get_theme("line"), color=False, width=24)
+        build = ui.line_prompt_block("привет мир привет мир", mode="build")
+        self.assertTrue(build[0].startswith("▌ build › привет"))
+        self.assertTrue(build[1].startswith("▌" + " " * 9))
+        self.assertEqual(
+            ui.line_prompt_cursor("привет мир привет мир", 13, "build"),
+            (1, 12),
+        )
+        empty = ui.line_prompt_block("", mode="plan")
+        self.assertTrue(empty[0].startswith("▌ plan › Ваш запрос…"))
+
     def test_input_lines_and_render(self):
         ui = UI(get_theme("terminal"), color=False, stream=io.StringIO(), width=30)
         lines = ui.input_lines("а" * 48)

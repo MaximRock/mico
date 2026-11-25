@@ -28,6 +28,8 @@ class Theme:
     code_keyword: str
     code_string: str
     code_comment: str
+    mode_label: str = "#c084fc"
+    mode_border: str = "#7c3aed"
 
 
 THEMES: dict[str, Theme] = {
@@ -49,6 +51,7 @@ THEMES: dict[str, Theme] = {
         code_keyword="#c678dd",
         code_string="#98c379",
         code_comment="#5c6370",
+        mode_border="#7c3aed",
     ),
     "line": Theme(
         name="line",
@@ -68,6 +71,7 @@ THEMES: dict[str, Theme] = {
         code_keyword="#c678dd",
         code_string="#98c379",
         code_comment="#5c6370",
+        mode_border="#a855f7",
     ),
 }
 

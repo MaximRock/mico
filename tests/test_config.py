@@ -11,6 +11,7 @@ from mico.config import (
     ConfigError,
     default_profiles,
     load_config,
+    select_mode,
     select_profile,
     select_theme,
 )
@@ -131,6 +132,43 @@ class TestConfig(unittest.TestCase):
         with patch.dict(os.environ, {"MICO_THEME": "nope"}, clear=False):
             with self.assertRaisesRegex(ConfigError, "Неизвестная тема"):
                 select_theme(config)
+
+    def test_default_mode(self):
+        self.write({})
+        self.assertEqual(load_config(self.path).mode, "plan")
+
+    def test_config_mode(self):
+        self.write({"mode": "build"})
+        self.assertEqual(load_config(self.path).mode, "build")
+
+    def test_invalid_config_mode(self):
+        self.write({"mode": "nope"})
+        with self.assertRaisesRegex(ConfigError, "Неизвестный режим"):
+            load_config(self.path)
+
+    def test_config_mode_not_string(self):
+        self.write({"mode": 1})
+        with self.assertRaisesRegex(ConfigError, "mode"):
+            load_config(self.path)
+
+    def test_mode_precedence(self):
+        self.write({"mode": "build"})
+        config = load_config(self.path)
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(select_mode(config), "build")
+        with patch.dict(os.environ, {"MICO_MODE": "plan"}, clear=False):
+            self.assertEqual(select_mode(config), "plan")
+            self.assertEqual(select_mode(config, "build"), "build")
+
+    def test_unknown_mode_selection(self):
+        self.write({})
+        config = load_config(self.path)
+        with patch.dict(os.environ, {}, clear=True):
+            with self.assertRaisesRegex(ConfigError, "Неизвестный режим"):
+                select_mode(config, "nope")
+        with patch.dict(os.environ, {"MICO_MODE": "nope"}, clear=False):
+            with self.assertRaisesRegex(ConfigError, "Неизвестный режим"):
+                select_mode(config)
 
 
 if __name__ == "__main__":

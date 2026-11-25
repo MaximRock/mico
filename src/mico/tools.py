@@ -31,6 +31,7 @@ class ToolError(Exception):
 class ToolContext:
     workspace: Path
     confirm: Callable[[str], bool] | None = None
+    mode: str = "build"
 
 
 @dataclass(frozen=True)
@@ -327,8 +328,11 @@ def _bash(args: dict, context: ToolContext) -> str:
     return f"код: {result.returncode}\n{truncate_output(output, BASH_OUTPUT_LIMIT) or '(пусто)'}"
 
 
-def default_tools() -> dict[str, Tool]:
-    return {
+READ_ONLY_TOOLS = {"read_file", "list_files", "grep"}
+
+
+def default_tools(mode: str = "build") -> dict[str, Tool]:
+    tools = {
         "read_file": Tool(
             name="read_file",
             description="Read a text file, optionally only a range of lines.",
@@ -396,6 +400,9 @@ def default_tools() -> dict[str, Tool]:
             handler=_bash,
         ),
     }
+    if mode == "plan":
+        return {name: tool for name, tool in tools.items() if name in READ_ONLY_TOOLS}
+    return tools
 
 
 def tool_schemas(tools: dict[str, Tool] | None = None) -> list[dict]:
@@ -432,10 +439,25 @@ def run_tool(
     return tool.handler(arguments, context)
 
 
-def system_prompt(workspace: Path) -> str:
+def system_prompt(workspace: Path, mode: str = "build") -> str:
+    if mode == "plan":
+        mode_rule = (
+            "Ты в режиме plan: объясняй, показывай и составляй план решения. "
+            "Не создавай и не изменяй файлы и не запускай команды: для этого "
+            "нужно переключиться в режим build командой /mode build. "
+            "Сначала разбор и план, полное готовое решение — только по явной просьбе. "
+            "Учебные и теоретические вопросы решай сразу, без чтения файлов проекта. "
+        )
+    else:
+        mode_rule = (
+            "Ты в режиме build: выполняй задачу инструментами по шагам. "
+            "Для записи файлов и запуска команд сразу вызывай инструмент: "
+            "подтверждение запросит mico. "
+        )
     return (
         "Ты — mico, терминальный ассистент для локальной модели. "
-        "Если пользователь просит показать файл или соглашается посмотреть его, "
+        + mode_rule
+        + "Если пользователь просит показать файл или соглашается посмотреть его, "
         "вызови read_file и выведи содержимое целиком в блоке кода, без пересказа. "
         "«Да» после твоего вопроса про файл означает «покажи файл целиком». "
         "Не говори, что файл не найден, пока read_file не вернул ошибку. "
@@ -447,7 +469,5 @@ def system_prompt(workspace: Path) -> str:
         f"Рабочая папка: {workspace}. Читай файлы только через инструменты, "
         "пути должны быть внутри рабочей папки. "
         "Если инструмент обрезал файл — скажи об этом. "
-        "Для записи файлов и запуска команд сразу вызывай инструмент: "
-        "подтверждение запросит mico. "
         "Когда ответ готов, дай финальный ответ без вызовов инструментов."
     )

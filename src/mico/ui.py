@@ -193,14 +193,27 @@ def _chunk_cursor(
     return len(chunks) - 1, pad + len(chunk)
 
 
+def mode_pad(mode: str | None) -> int:
+    """Width in terminal cells of the input prefix for a mode label."""
+    if not mode:
+        return 4
+    return 4 + display_width(mode) + 1
+
+
+def _mode_width(width: int, pad: int) -> int:
+    return max(1, width - (pad - 4))
+
+
 def input_chunks(text: str, width: int) -> list[str]:
     inner = max(1, width - 6)
     return [chunk for _, chunk in _wrap_chunks(text, inner)]
 
 
-def input_cursor(text: str, pos: int, width: int) -> tuple[int, int]:
+def input_cursor(
+    text: str, pos: int, width: int, pad: int = 4
+) -> tuple[int, int]:
     inner = max(1, width - 6)
-    return _chunk_cursor(_wrap_chunks(text, inner), pos, 4)
+    return _chunk_cursor(_wrap_chunks(text, inner), pos, pad)
 
 
 def line_input_chunks(text: str, width: int) -> list[str]:
@@ -208,9 +221,11 @@ def line_input_chunks(text: str, width: int) -> list[str]:
     return [chunk for _, chunk in _wrap_chunks(text, inner)]
 
 
-def line_input_cursor(text: str, pos: int, width: int) -> tuple[int, int]:
+def line_input_cursor(
+    text: str, pos: int, width: int, pad: int = 4
+) -> tuple[int, int]:
     inner = max(1, width - 4)
-    return _chunk_cursor(_wrap_chunks(text, inner), pos, 4)
+    return _chunk_cursor(_wrap_chunks(text, inner), pos, pad)
 
 
 def wrap_text(text: str, width: int) -> list[str]:
@@ -275,11 +290,14 @@ class UI:
             return
         print(self._top("Вы", self.theme.user_border), file=self.stream)
 
-    def prompt(self) -> str:
+    def prompt(self, mode: str | None = None) -> str:
         if self.plain:
-            return "mico> "
+            return f"mico [{mode}]> " if mode else "mico> "
         if self.theme.style == "box":
-            return self._paint("│ › ", self.theme.user)
+            prefix = f"{mode} › " if mode else "› "
+            return self._paint(f"│ {prefix}", self.theme.user)
+        if mode:
+            return self._paint(f"▌ {mode} › ", self.theme.user)
         return self._paint("▌ ", self.theme.user)
 
     def user_end(self) -> None:
@@ -349,21 +367,32 @@ class UI:
             content = paint(line, self.theme.text, self.color, self.truecolor)
             print(f"{prefix}{content}", file=self.stream)
 
-    def line_prompt_block(self, text: str) -> list[str]:
-        width = self._line_width()
+    def line_prompt_block(self, text: str, mode: str | None = None) -> list[str]:
+        pad = mode_pad(mode)
+        width = _mode_width(self._line_width(), pad)
         inner = max(1, width - 4)
+        label = f"▌ {mode} › " if mode else "▌ › "
+        prefix_color = (
+            self.theme.mode_label if mode == "build" else self.theme.user
+        )
         if not text:
-            prefix = self._paint("▌ › ", self.theme.user)
+            prefix = self._paint(label, prefix_color)
             placeholder = self._paint("Ваш запрос…", self.theme.muted)
             return [prefix + placeholder]
         lines = []
+        continuation = "▌" + " " * (pad - 1)
         for index, chunk in enumerate(line_input_chunks(text, width)):
-            prefix = "▌ › " if index == 0 else "▌   "
-            lines.append(self._paint(prefix, self.theme.user) + chunk.ljust(inner))
+            prefix = label if index == 0 else continuation
+            lines.append(self._paint(prefix, prefix_color) + chunk.ljust(inner))
         return lines
 
-    def line_prompt_cursor(self, text: str, pos: int) -> tuple[int, int]:
-        return line_input_cursor(text, pos, self._line_width())
+    def line_prompt_cursor(
+        self, text: str, pos: int, mode: str | None = None
+    ) -> tuple[int, int]:
+        pad = mode_pad(mode)
+        return line_input_cursor(
+            text, pos, _mode_width(self._line_width(), pad), pad
+        )
 
     def _split_code_blocks(self, text: str) -> list[dict]:
         segments: list[dict] = []
@@ -508,12 +537,18 @@ class UI:
     def question(self, text: str) -> str:
         return self._paint(text, self.theme.tool)
 
-    def input_lines(self, text: str) -> list[str]:
-        width = self._line_width()
+    def input_lines(self, text: str, mode: str | None = None) -> list[str]:
+        pad = mode_pad(mode)
+        width = _mode_width(self._line_width(), pad)
         inner = max(1, width - 6)
+        build = mode == "build"
+        prefix_color = self.theme.mode_label if build else self.theme.user
+        border_color = self.theme.mode_border if build else self.theme.user_border
+        label = f"│ {mode} › " if mode else "│ › "
+        continuation = "│" + " " * (pad - 1)
         lines = []
         for index, chunk in enumerate(input_chunks(text, width)):
-            prefix = "│ › " if index == 0 else "│   "
+            prefix = label if index == 0 else continuation
             if not text:
                 placeholder = "Введите сообщение…"[:inner]
                 body = self._paint(placeholder, self.theme.muted)
@@ -522,22 +557,29 @@ class UI:
                 body = chunk
                 padding = " " * max(0, inner - display_width(chunk))
             lines.append(
-                self._paint(prefix, self.theme.user)
+                self._paint(prefix, prefix_color)
                 + body
                 + padding
-                + self._paint(" │", self.theme.user_border)
+                + self._paint(" │", border_color)
             )
         return lines
 
-    def input_block(self, text: str) -> list[str]:
+    def input_block(self, text: str, mode: str | None = None) -> list[str]:
         width = self._line_width()
-        body = self.input_lines(text)
-        top = self._top("Вы", self.theme.user_border)
-        bottom = self._bottom(self.theme.user_border)
+        body = self.input_lines(text, mode)
+        build = mode == "build"
+        border = self.theme.mode_border if build else self.theme.user_border
+        top = self._top("Вы", border)
+        bottom = self._bottom(border)
         return [top, *body, bottom]
 
-    def input_cursor(self, text: str, pos: int) -> tuple[int, int]:
-        row, column = input_cursor(text, pos, self._line_width())
+    def input_cursor(
+        self, text: str, pos: int, mode: str | None = None
+    ) -> tuple[int, int]:
+        pad = mode_pad(mode)
+        row, column = input_cursor(
+            text, pos, _mode_width(self._line_width(), pad), pad
+        )
         return row + 1, column
 
     def clear_input(self, count: int, row: int = 0) -> str:

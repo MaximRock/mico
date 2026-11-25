@@ -47,7 +47,7 @@ TASKS = [
 
 
 def run_mico(task: dict) -> tuple[bool, float, str]:
-    command = [sys.executable, "-m", "mico"]
+    command = [sys.executable, "-m", "mico", "--mode", "build"]
     if task.get("yes"):
         command.append("--yes")
     command.extend(["-p", task["prompt"]])

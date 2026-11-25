@@ -12,6 +12,7 @@ from mico.tools import (
     _grep_python,
     default_tools,
     run_tool,
+    system_prompt,
     tool_schemas,
 )
 
@@ -51,6 +52,32 @@ class TestTools(unittest.TestCase):
             names,
             {"read_file", "list_files", "grep", "write_file", "bash"},
         )
+
+    def test_plan_mode_has_only_read_tools(self):
+        plan = default_tools("plan")
+        self.assertEqual(set(plan), {"read_file", "list_files", "grep"})
+        self.assertEqual(
+            {schema["function"]["name"] for schema in tool_schemas(plan)},
+            {"read_file", "list_files", "grep"},
+        )
+
+    def test_plan_mode_rejects_write_tool(self):
+        with self.assertRaisesRegex(ToolError, "Неизвестный инструмент"):
+            run_tool(
+                default_tools("plan"),
+                self.yes_context,
+                "write_file",
+                {"path": "x.txt", "content": "x"},
+            )
+
+    def test_system_prompt_describes_mode(self):
+        plan_prompt = system_prompt(self.root, "plan")
+        build_prompt = system_prompt(self.root, "build")
+        self.assertIn("режиме plan", plan_prompt)
+        self.assertIn("/mode build", plan_prompt)
+        self.assertNotIn("сразу вызывай инструмент", plan_prompt)
+        self.assertIn("режиме build", build_prompt)
+        self.assertIn("сразу вызывай инструмент", build_prompt)
 
     def test_read_file_numbered_and_range(self):
         result = self.call("read_file", {"path": "STATUS.md"})

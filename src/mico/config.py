@@ -10,11 +10,13 @@ from .themes import DEFAULT_THEME, ThemeError, get_theme
 DEFAULT_PROFILE = "qwen3-coder-30b"
 DEFAULT_BASE_URL = "http://127.0.0.1:8080/v1"
 DEFAULT_TEMPLATE_KWARGS = {"enable_thinking": False}
+MODES = ("plan", "build")
+DEFAULT_MODE = "plan"
 
 _STRING_FIELDS = {"base_url", "model"}
 _INT_FIELDS = {"context", "input_budget", "max_tokens", "max_steps"}
 _FLOAT_FIELDS = {"temperature", "timeout_connect", "timeout_read"}
-_ALLOWED_TOP_LEVEL = {"default_profile", "profiles", "session_dir", "theme"}
+_ALLOWED_TOP_LEVEL = {"default_profile", "profiles", "session_dir", "theme", "mode"}
 
 
 class ConfigError(Exception):
@@ -42,6 +44,7 @@ class Config:
     session_dir: Path
     profiles: dict[str, Profile]
     theme: str = DEFAULT_THEME
+    mode: str = DEFAULT_MODE
     source: Path | None = None
 
 
@@ -73,6 +76,17 @@ def state_dir() -> Path:
     base = os.environ.get("XDG_STATE_HOME")
     root = Path(base).expanduser() if base else Path.home() / ".local" / "state"
     return root / "mico"
+
+
+def _checked_mode(value: object, label: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ConfigError(f"{label} должен быть непустой строкой")
+    mode = value.strip()
+    if mode not in MODES:
+        raise ConfigError(
+            f"Неизвестный режим «{mode}». Доступны: {', '.join(MODES)}"
+        )
+    return mode
 
 
 def _validate_profile(profile: Profile) -> None:
@@ -145,6 +159,7 @@ def load_config(path: Path | None = None) -> Config:
     profiles = default_profiles()
     default_profile = DEFAULT_PROFILE
     theme = DEFAULT_THEME
+    mode = DEFAULT_MODE
     session_dir = state_dir() / "sessions"
     exists = source.exists()
     if exists:
@@ -198,6 +213,8 @@ def load_config(path: Path | None = None) -> Config:
                 get_theme(theme)
             except ThemeError as error:
                 raise ConfigError(f"Конфиг {source}: {error}") from error
+        if "mode" in data:
+            mode = _checked_mode(data["mode"], f"Конфиг {source}: mode")
     elif explicit:
         raise ConfigError(f"Конфиг не найден: {source}")
     return Config(
@@ -205,6 +222,7 @@ def load_config(path: Path | None = None) -> Config:
         session_dir=session_dir,
         profiles=profiles,
         theme=theme,
+        mode=mode,
         source=source if exists else None,
     )
 
@@ -247,3 +265,8 @@ def select_theme(config: Config, name: str | None = None) -> str:
     except ThemeError as error:
         raise ConfigError(str(error)) from error
     return theme_name
+
+
+def select_mode(config: Config, name: str | None = None) -> str:
+    mode = name or os.environ.get("MICO_MODE") or config.mode
+    return _checked_mode(mode, "Режим")
