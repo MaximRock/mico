@@ -2,11 +2,11 @@
 
 ## Сейчас
 
-- Этап: публикация на GitHub и установка через ~/.dotfiles
+- Этап: опубликован на GitHub и установлен через ~/.dotfiles
 - Модель: Qwen3-Coder-30B-A3B-Instruct Q4_K_M
 - Сервер: запущен, `http://127.0.0.1:8080`, `/health` — ok
-- Последняя проверка: 173 теста, `nix build`
-- Следующее действие: коммит и пуш (этап 3)
+- Последняя проверка: 173 теста, `nix build`, `nixos-rebuild build/switch`, `mico 0.1.0` в PATH
+- Следующее действие: коммит dotfiles по команде
 - Итог P5: 38 тестов, smoke 6/6, сравнение 5/5, `nix build` и `nix run` работают
 - Доработки: сжатие результатов, UTF-8, IUTF8, короткая история, полный файл; 71 тест
 - Тема: 127 тестов, `nix build`, PTY-проверки ввода и обновлённый `docs/themes.md`
@@ -355,13 +355,13 @@
 - [x] `nix build`
 - [x] README: установка из GitHub и пример flake-инпута
 - [x] Добавить LICENSE (MIT)
-- [ ] Закоммитить текущие изменения
-- [ ] Создать публичный репозиторий MaximRock/mico и запушить
-- [ ] Добавить flake-инпут `mico` в `~/.dotfiles`
-- [ ] Добавить модуль `modules.home.mico` и включить его
-- [ ] Проверить `nixos-rebuild build --flake ~/.dotfiles#nixos`
-- [ ] Переключить систему через `nixos-rebuild switch` (нужен sudo)
-- [ ] Проверить `mico --version` в PATH
+- [x] Закоммитить текущие изменения
+- [x] Создать публичный репозиторий MaximRock/mico и запушить
+- [x] Добавить flake-инпут `mico` в `~/.dotfiles`
+- [x] Добавить модуль `modules.home.mico` и включить его
+- [x] Проверить `nixos-rebuild build --flake ~/.dotfiles#nixos`
+- [x] Переключить систему через `nixos-rebuild switch` (нужен sudo)
+- [x] Проверить `mico --version` в PATH
 
 ## Журнал
 
@@ -404,3 +404,4 @@
 | 22-11 | — | режимы plan (по умолчанию, только чтение) и build (все инструменты); `--mode`, `MICO_MODE`, `/mode`; 166 тестов, `nix build`, live-проверка plan | метка режима в вводе |
 | 22-11 | — | метка режима в строке ввода: `plan` синим, `build` сиреневым, курсор и перенос учтены; 173 теста | `nix build`, PTY-проверка, коммит по команде |
 | 25-11 | — | проверка: 173 теста, `nix build`; README про установку из GitHub, LICENSE MIT | коммит и публикация на GitHub |
+| 25-11 | — | публикация MaximRock/mico; flake-инпут и модуль `modules.home.mico` в `~/.dotfiles`; `nixos-rebuild build/switch`; `mico 0.1.0` в PATH | коммит dotfiles по команде |
