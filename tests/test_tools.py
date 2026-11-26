@@ -15,6 +15,7 @@ from mico.tools import (
     system_prompt,
     tool_schemas,
 )
+from mico.web import SearchResult, WebError
 
 
 class TestTools(unittest.TestCase):
@@ -50,16 +51,36 @@ class TestTools(unittest.TestCase):
         }
         self.assertEqual(
             names,
-            {"read_file", "list_files", "grep", "write_file", "bash"},
+            {
+                "read_file",
+                "list_files",
+                "grep",
+                "write_file",
+                "bash",
+                "web_search",
+                "fetch_url",
+            },
         )
 
     def test_plan_mode_has_only_read_tools(self):
         plan = default_tools("plan")
-        self.assertEqual(set(plan), {"read_file", "list_files", "grep"})
+        self.assertEqual(
+            set(plan),
+            {"read_file", "list_files", "grep", "web_search", "fetch_url"},
+        )
         self.assertEqual(
             {schema["function"]["name"] for schema in tool_schemas(plan)},
-            {"read_file", "list_files", "grep"},
+            {"read_file", "list_files", "grep", "web_search", "fetch_url"},
         )
+
+    def test_web_off_removes_web_tools(self):
+        registry = default_tools("build", web=False)
+        self.assertEqual(
+            set(registry),
+            {"read_file", "list_files", "grep", "write_file", "bash"},
+        )
+        plan = default_tools("plan", web=False)
+        self.assertEqual(set(plan), {"read_file", "list_files", "grep"})
 
     def test_plan_mode_rejects_write_tool(self):
         with self.assertRaisesRegex(ToolError, "Неизвестный инструмент"):
@@ -78,6 +99,13 @@ class TestTools(unittest.TestCase):
         self.assertNotIn("сразу вызывай инструмент", plan_prompt)
         self.assertIn("режиме build", build_prompt)
         self.assertIn("сразу вызывай инструмент", build_prompt)
+
+    def test_system_prompt_describes_web(self):
+        build_prompt = system_prompt(self.root, "build")
+        self.assertIn("web_search", build_prompt)
+        self.assertIn("fetch_url", build_prompt)
+        no_web = system_prompt(self.root, "build", web=False)
+        self.assertNotIn("web_search", no_web)
 
     def test_read_file_numbered_and_range(self):
         result = self.call("read_file", {"path": "STATUS.md"})
@@ -165,6 +193,84 @@ class TestTools(unittest.TestCase):
         ):
             with self.assertRaisesRegex(ToolError, "таймаут"):
                 self.call("bash", {"command": "sleep 999"}, self.yes_context)
+
+
+class TestWebTools(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.context = ToolContext(workspace=self.root)
+        self.no_web = ToolContext(workspace=self.root, web=False)
+        self.registry = default_tools()
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def call(self, name: str, arguments: dict, context=None) -> str:
+        return run_tool(self.registry, context or self.context, name, arguments)
+
+    def test_web_search_formats_results(self):
+        results = [SearchResult("Asyncio guide", "https://docs.python.org", "About asyncio.")]
+        with (
+            patch("mico.tools.search_web", return_value=results) as search,
+            patch(
+                "mico.tools.format_results",
+                return_value="Результаты поиска «asyncio»:",
+            ) as fmt,
+        ):
+            out = self.call("web_search", {"query": "asyncio", "limit": "3"})
+        self.assertEqual(out, "Результаты поиска «asyncio»:")
+        search.assert_called_once_with("asyncio", 3)
+        fmt.assert_called_once()
+
+    def test_web_search_defaults(self):
+        with patch("mico.tools.search_web", return_value=[]) as search:
+            out = self.call("web_search", {"query": "  asyncio  "})
+        self.assertIn("нет результатов", out)
+        search.assert_called_once_with("asyncio", 5)
+
+    def test_web_search_requires_query(self):
+        with self.assertRaisesRegex(ToolError, "query"):
+            self.call("web_search", {})
+
+    def test_web_search_disabled(self):
+        with self.assertRaisesRegex(ToolError, "отключён"):
+            self.call("web_search", {"query": "asyncio"}, self.no_web)
+
+    def test_web_search_wraps_web_error(self):
+        with patch(
+            "mico.tools.search_web",
+            side_effect=WebError("Поиск не удался. Bing: HTTP 500"),
+        ):
+            with self.assertRaisesRegex(ToolError, "Поиск не удался"):
+                self.call("web_search", {"query": "asyncio"})
+
+    def test_fetch_url_returns_page(self):
+        with (
+            patch(
+                "mico.tools.fetch_page",
+                return_value="URL: https://example.com\n\nПример страницы",
+            ) as fetch,
+        ):
+            out = self.call("fetch_url", {"url": " https://example.com ", "limit": 2000})
+        self.assertIn("Пример страницы", out)
+        fetch.assert_called_once_with("https://example.com", 2000)
+
+    def test_fetch_url_requires_url(self):
+        with self.assertRaisesRegex(ToolError, "url"):
+            self.call("fetch_url", {})
+
+    def test_fetch_url_disabled(self):
+        with self.assertRaisesRegex(ToolError, "отключена"):
+            self.call("fetch_url", {"url": "https://example.com"}, self.no_web)
+
+    def test_fetch_url_wraps_web_error(self):
+        with patch(
+            "mico.tools.fetch_page",
+            side_effect=WebError("Запрещён внутренний или служебный адрес: http://127.0.0.1"),
+        ):
+            with self.assertRaisesRegex(ToolError, "служебный адрес"):
+                self.call("fetch_url", {"url": "http://127.0.0.1"})
 
 
 if __name__ == "__main__":

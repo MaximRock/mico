@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+<channel>
+<title>Погода в Москве - Google Новости</title>
+<item>
+<title>Погода в Москве: снег и сильный ветер</title>
+<link>https://news.google.com/rss/articles/abc</link>
+<description>&lt;a href="https://news.google.com/rss/articles/abc"&gt;Погода в Москве&lt;/a&gt;&amp;nbsp;&amp;nbsp;&lt;font color="#6f6f6f"&gt;mos.ru&lt;/font&gt;</description>
+</item>
+<item>
+<title>Python asyncio gather: полное руководство</title>
+<link>https://news.google.com/rss/articles/def</link>
+<description>Разбираем asyncio.gather на примерах.</description>
+</item>
+<item>
+<title>Без ссылки</title>
+<description>Этот результат нужно пропустить.</description>
+</item>
+</channel>
+</rss>

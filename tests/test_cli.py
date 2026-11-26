@@ -15,6 +15,7 @@ from unittest.mock import patch
 from mico.agent import AgentResult
 from mico.__main__ import (
     _ask,
+    _build_parser,
     _enable_utf8_input,
     _model_name_for_header,
     _normalize_paste,
@@ -80,6 +81,20 @@ class TestWidth(unittest.TestCase):
     def test_zero(self):
         with self.assertRaises(ConfigError):
             _selected_width("0")
+
+
+class TestWebFlag(unittest.TestCase):
+    def test_default_is_none(self):
+        args = _build_parser().parse_args([])
+        self.assertIsNone(args.web)
+
+    def test_web_on(self):
+        args = _build_parser().parse_args(["--web"])
+        self.assertIs(args.web, True)
+
+    def test_web_off(self):
+        args = _build_parser().parse_args(["--no-web"])
+        self.assertIs(args.web, False)
 
 
 class TestHeaderModel(unittest.TestCase):
@@ -526,7 +541,10 @@ class TestReplCommands(unittest.TestCase):
             self.assertIn("Режим: build", output)
             self.assertEqual(len(seen), 2)
             self.assertEqual(seen[0][0], "plan")
-            self.assertEqual(seen[0][1], ["grep", "list_files", "read_file"])
+            self.assertEqual(
+                seen[0][1],
+                ["fetch_url", "grep", "list_files", "read_file", "web_search"],
+            )
             self.assertIn("режиме plan", seen[0][2])
             self.assertEqual(seen[1][0], "build")
             self.assertIn("write_file", seen[1][1])

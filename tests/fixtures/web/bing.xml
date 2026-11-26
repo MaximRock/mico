@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<rss version="2.0">
+  <channel>
+    <title>Bing: asyncio gather</title>
+    <link>https://www.bing.com/search?q=asyncio+gather</link>
+    <description>Результаты поиска</description>
+    <item>
+      <title>asyncio — Asynchronous I/O</title>
+      <link>https://docs.python.org/3/library/asyncio.html</link>
+      <description>Документация &lt;b&gt;asyncio&lt;/b&gt;: &#171;асинхронный ввод-вывод&#187; &#8212; корутины, задачи и циклы событий.</description>
+    </item>
+    <item>
+      <title>Пример страницы</title>
+      <link>https://www.bing.com/ck/a?!&amp;&amp;p=abc&amp;u=a1aHR0cHM6Ly9leGFtcGxlLmNvbS9wYWdl&amp;ntb=1</link>
+      <description>Описание примера.</description>
+    </item>
+    <item>
+      <title>asyncio.gather documentation</title>
+      <link>https://docs.python.org/3/library/asyncio-task.html#asyncio.gather</link>
+      <description>Run awaitable objects concurrently.</description>
+    </item>
+    <item>
+      <title>Без ссылки</title>
+      <description>Такой результат нужно пропустить.</description>
+    </item>
+  </channel>
+</rss>

@@ -14,6 +14,7 @@ from mico.config import (
     select_mode,
     select_profile,
     select_theme,
+    select_web,
 )
 
 
@@ -169,6 +170,40 @@ class TestConfig(unittest.TestCase):
         with patch.dict(os.environ, {"MICO_MODE": "nope"}, clear=False):
             with self.assertRaisesRegex(ConfigError, "Неизвестный режим"):
                 select_mode(config)
+
+    def test_default_web(self):
+        self.write({})
+        self.assertTrue(load_config(self.path).web)
+
+    def test_config_web(self):
+        self.write({"web": False})
+        self.assertFalse(load_config(self.path).web)
+
+    def test_config_web_not_bool(self):
+        self.write({"web": "no"})
+        with self.assertRaisesRegex(ConfigError, "web"):
+            load_config(self.path)
+
+    def test_web_precedence(self):
+        self.write({"web": False})
+        config = load_config(self.path)
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(select_web(config))
+        with patch.dict(os.environ, {"MICO_WEB": "1"}, clear=False):
+            self.assertTrue(select_web(config))
+            self.assertTrue(select_web(config, None))
+            self.assertFalse(select_web(config, False))
+        with patch.dict(os.environ, {"MICO_WEB": "0"}, clear=False):
+            self.assertFalse(select_web(config, None))
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertTrue(select_web(config, True))
+
+    def test_web_env_invalid(self):
+        self.write({})
+        config = load_config(self.path)
+        with patch.dict(os.environ, {"MICO_WEB": "maybe"}, clear=False):
+            with self.assertRaisesRegex(ConfigError, "MICO_WEB"):
+                select_web(config)
 
 
 if __name__ == "__main__":

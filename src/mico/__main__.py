@@ -23,6 +23,7 @@ from .config import (
     select_mode,
     select_profile,
     select_theme,
+    select_web,
 )
 from .context import estimate_messages
 from .llm import LLMError, resolve_model
@@ -79,6 +80,12 @@ def _build_parser() -> argparse.ArgumentParser:
         "--mode",
         choices=MODES,
         help="режим: plan — объяснения и план, build — выполнение",
+    )
+    parser.add_argument(
+        "--web",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="включить интернет-поиск (--web / --no-web)",
     )
     parser.add_argument(
         "--color",
@@ -323,7 +330,7 @@ def _new_messages(context: ToolContext) -> list[dict]:
     return [
         {
             "role": "system",
-            "content": system_prompt(context.workspace, context.mode),
+            "content": system_prompt(context.workspace, context.mode, context.web),
         }
     ]
 
@@ -343,7 +350,7 @@ def _refresh_system(messages: list[dict], context: ToolContext) -> None:
         found = retrieval_note(messages, query)
         if found:
             notes.append(found)
-    content = system_prompt(context.workspace, context.mode)
+    content = system_prompt(context.workspace, context.mode, context.web)
     if notes:
         content += "\n\n" + "\n".join(notes)
     prompt = {"role": "system", "content": content}
@@ -479,7 +486,7 @@ def _resume(
     messages[:] = loaded.messages
     prompt = {
         "role": "system",
-        "content": system_prompt(workspace, context.mode),
+        "content": system_prompt(workspace, context.mode, context.web),
     }
     if messages and messages[0].get("role") == "system":
         messages[0] = prompt
@@ -600,7 +607,7 @@ def _run_repl(
                 )
                 continue
             context = replace(context, mode=argument)
-            registry = default_tools(argument)
+            registry = default_tools(argument, context.web)
             schemas = tool_schemas(registry)
             _refresh_system(messages, context)
             print(f"Режим: {argument}")
@@ -655,6 +662,7 @@ def main(argv: list[str] | None = None) -> int:
         config = load_config(Path(args.config) if args.config else None)
         theme_name = select_theme(config, args.theme)
         mode = select_mode(config, args.mode)
+        web = select_web(config, args.web)
         profile = select_profile(
             config,
             name=args.profile,
@@ -682,8 +690,9 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         print(f"папка:   {workspace}", file=sys.stderr)
+        print(f"сеть:    {'вкл' if web else 'выкл (--no-web)'}", file=sys.stderr)
         print(f"конфиг:  {config.source or 'встроенный'}", file=sys.stderr)
-    registry = default_tools(mode)
+    registry = default_tools(mode, web)
     schemas = tool_schemas(registry)
     if args.prompt is not None:
         ui.app_header(header_model)
@@ -693,7 +702,7 @@ def main(argv: list[str] | None = None) -> int:
         def confirm(prompt: str) -> bool:
             return _confirm_interactive(prompt, ui)
 
-    tool_context = ToolContext(workspace=workspace, confirm=confirm, mode=mode)
+    tool_context = ToolContext(workspace=workspace, confirm=confirm, mode=mode, web=web)
     if args.prompt is not None:
         return _run_once(
             profile,

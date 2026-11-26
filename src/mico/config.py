@@ -16,7 +16,7 @@ DEFAULT_MODE = "plan"
 _STRING_FIELDS = {"base_url", "model"}
 _INT_FIELDS = {"context", "input_budget", "max_tokens", "max_steps"}
 _FLOAT_FIELDS = {"temperature", "timeout_connect", "timeout_read"}
-_ALLOWED_TOP_LEVEL = {"default_profile", "profiles", "session_dir", "theme", "mode"}
+_ALLOWED_TOP_LEVEL = {"default_profile", "profiles", "session_dir", "theme", "mode", "web"}
 
 
 class ConfigError(Exception):
@@ -45,6 +45,7 @@ class Config:
     profiles: dict[str, Profile]
     theme: str = DEFAULT_THEME
     mode: str = DEFAULT_MODE
+    web: bool = True
     source: Path | None = None
 
 
@@ -160,6 +161,7 @@ def load_config(path: Path | None = None) -> Config:
     default_profile = DEFAULT_PROFILE
     theme = DEFAULT_THEME
     mode = DEFAULT_MODE
+    web = True
     session_dir = state_dir() / "sessions"
     exists = source.exists()
     if exists:
@@ -215,6 +217,11 @@ def load_config(path: Path | None = None) -> Config:
                 raise ConfigError(f"Конфиг {source}: {error}") from error
         if "mode" in data:
             mode = _checked_mode(data["mode"], f"Конфиг {source}: mode")
+        if "web" in data:
+            raw_web = data["web"]
+            if not isinstance(raw_web, bool):
+                raise ConfigError(f"Конфиг {source}: web должен быть true или false")
+            web = raw_web
     elif explicit:
         raise ConfigError(f"Конфиг не найден: {source}")
     return Config(
@@ -223,6 +230,7 @@ def load_config(path: Path | None = None) -> Config:
         profiles=profiles,
         theme=theme,
         mode=mode,
+        web=web,
         source=source if exists else None,
     )
 
@@ -270,3 +278,23 @@ def select_theme(config: Config, name: str | None = None) -> str:
 def select_mode(config: Config, name: str | None = None) -> str:
     mode = name or os.environ.get("MICO_MODE") or config.mode
     return _checked_mode(mode, "Режим")
+
+
+_WEB_ENV_TRUE = {"1", "true", "yes", "on"}
+_WEB_ENV_FALSE = {"0", "false", "no", "off"}
+
+
+def select_web(config: Config, flag: bool | None = None) -> bool:
+    if flag is not None:
+        return flag
+    env = os.environ.get("MICO_WEB")
+    if env:
+        normalized = env.strip().lower()
+        if normalized in _WEB_ENV_TRUE:
+            return True
+        if normalized in _WEB_ENV_FALSE:
+            return False
+        raise ConfigError(
+            "MICO_WEB должен быть 1/true/yes/on или 0/false/no/off"
+        )
+    return config.web

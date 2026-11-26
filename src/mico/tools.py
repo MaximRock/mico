@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Callable
 
 from .context import truncate_output
+from .web import PAGE_TEXT_LIMIT, SEARCH_LIMIT, WebError, fetch_page, format_results, search_web
 
 MAX_LINES = 400
 MAX_BYTES = 48 * 1024
@@ -32,6 +33,7 @@ class ToolContext:
     workspace: Path
     confirm: Callable[[str], bool] | None = None
     mode: str = "build"
+    web: bool = True
 
 
 @dataclass(frozen=True)
@@ -328,10 +330,42 @@ def _bash(args: dict, context: ToolContext) -> str:
     return f"код: {result.returncode}\n{truncate_output(output, BASH_OUTPUT_LIMIT) or '(пусто)'}"
 
 
-READ_ONLY_TOOLS = {"read_file", "list_files", "grep"}
+def _web_search(args: dict, context: ToolContext) -> str:
+    if not context.web:
+        raise ToolError("Интернет-поиск отключён (--no-web).")
+    query = args.get("query")
+    if not isinstance(query, str) or not query.strip():
+        raise ToolError("query должен быть непустой строкой")
+    limit = _as_int(args.get("limit"), "limit")
+    if limit is None:
+        limit = SEARCH_LIMIT
+    cleaned = query.strip()
+    try:
+        results = search_web(cleaned, limit)
+    except WebError as error:
+        raise ToolError(str(error)) from error
+    return format_results(cleaned, results)
 
 
-def default_tools(mode: str = "build") -> dict[str, Tool]:
+def _fetch_url(args: dict, context: ToolContext) -> str:
+    if not context.web:
+        raise ToolError("Загрузка страниц отключена (--no-web).")
+    url = args.get("url")
+    if not isinstance(url, str) or not url.strip():
+        raise ToolError("url должен быть непустой строкой")
+    limit = _as_int(args.get("limit"), "limit")
+    if limit is None:
+        limit = PAGE_TEXT_LIMIT
+    try:
+        return fetch_page(url.strip(), limit)
+    except WebError as error:
+        raise ToolError(str(error)) from error
+
+
+READ_ONLY_TOOLS = {"read_file", "list_files", "grep", "web_search", "fetch_url"}
+
+
+def default_tools(mode: str = "build", web: bool = True) -> dict[str, Tool]:
     tools = {
         "read_file": Tool(
             name="read_file",
@@ -400,6 +434,49 @@ def default_tools(mode: str = "build") -> dict[str, Tool]:
             handler=_bash,
         ),
     }
+    if web:
+        tools.update(
+            {
+                "web_search": Tool(
+                    name="web_search",
+                    description="Search the web and return titles, links and snippets.",
+                    parameters={
+                        "type": "object",
+                        "properties": {
+                            "query": {
+                                "type": "string",
+                                "description": "Search query.",
+                            },
+                            "limit": {
+                                "type": "integer",
+                                "description": "Number of results, 1-8, default is 5.",
+                            },
+                        },
+                        "required": ["query"],
+                    },
+                    handler=_web_search,
+                ),
+                "fetch_url": Tool(
+                    name="fetch_url",
+                    description="Download a web page and return its text content.",
+                    parameters={
+                        "type": "object",
+                        "properties": {
+                            "url": {
+                                "type": "string",
+                                "description": "Public http(s) URL to fetch.",
+                            },
+                            "limit": {
+                                "type": "integer",
+                                "description": "Max characters of extracted text, default is 6000.",
+                            },
+                        },
+                        "required": ["url"],
+                    },
+                    handler=_fetch_url,
+                ),
+            }
+        )
     if mode == "plan":
         return {name: tool for name, tool in tools.items() if name in READ_ONLY_TOOLS}
     return tools
@@ -439,7 +516,7 @@ def run_tool(
     return tool.handler(arguments, context)
 
 
-def system_prompt(workspace: Path, mode: str = "build") -> str:
+def system_prompt(workspace: Path, mode: str = "build", web: bool = True) -> str:
     if mode == "plan":
         mode_rule = (
             "Ты в режиме plan: объясняй, показывай и составляй план решения. "
@@ -454,9 +531,17 @@ def system_prompt(workspace: Path, mode: str = "build") -> str:
             "Для записи файлов и запуска команд сразу вызывай инструмент: "
             "подтверждение запросит mico. "
         )
+    web_rule = ""
+    if web:
+        web_rule = (
+            "Интернет доступен через web_search и fetch_url. Для фактов, новостей "
+            "или данных из сети сначала вызови web_search, а страницы читай через "
+            "fetch_url; в ответе указывай ссылки на источники. "
+        )
     return (
         "Ты — mico, терминальный ассистент для локальной модели. "
         + mode_rule
+        + web_rule
         + "Если пользователь просит показать файл или соглашается посмотреть его, "
         "вызови read_file и выведи содержимое целиком в блоке кода, без пересказа. "
         "«Да» после твоего вопроса про файл означает «покажи файл целиком». "
