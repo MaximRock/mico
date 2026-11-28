@@ -23,7 +23,7 @@
       '';
       mico = pkgs.python3Packages.buildPythonApplication {
         pname = "mico";
-        version = "0.1.0";
+        version = "0.2.0";
         pyproject = true;
         src = self;
         build-system = with pkgs.python3Packages; [ setuptools ];
