@@ -13,6 +13,7 @@ from mico.session import (
     append_message,
     check_workspace,
     create_session,
+    delete_session,
     list_sessions,
     load_session,
 )
@@ -535,6 +536,18 @@ class TestSession(unittest.TestCase):
         with self.assertRaises(SessionError):
             check_workspace(second, self.workspace)
         check_workspace(first, self.workspace)
+
+    def test_delete_session(self):
+        session = create_session(self.directory, self.workspace, PROFILE)
+        delete_session(session)
+        self.assertFalse(session.path.exists())
+        self.assertEqual(list_sessions(self.directory), [])
+
+    def test_delete_missing_session_reports_error(self):
+        session = create_session(self.directory, self.workspace, PROFILE)
+        session.path.unlink()
+        with self.assertRaisesRegex(SessionError, "Не могу удалить сессию"):
+            delete_session(session)
 
     def test_bad_trailing_line_ignored(self):
         session = create_session(self.directory, self.workspace, PROFILE)

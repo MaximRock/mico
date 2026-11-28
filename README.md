@@ -76,6 +76,8 @@ nix profile install github:MaximRock/mico
 | `/new` | Начинает новую сессию; старую сохраняет |
 | `/resume` | Показывает список сессий этой папки |
 | `/resume 2` или `/resume <id>` | Загружает сессию по номеру или ID |
+| `/delete` | Показывает сессии этой папки; текущая помечена |
+| `/delete 2` или `/delete <id>` | Удаляет сессию после подтверждения `y/N` |
 | `/mode [plan\|build]` | Показывает или переключает режим |
 | `/tokens` | Оценка истории и расход токенов последнего ответа |
 | `/exit` или `/quit` | Выход; для сохранённой сессии показывает команду продолжения |
@@ -129,6 +131,7 @@ nix profile install github:MaximRock/mico
 `MICO_MODEL`, `MICO_THEME`, `MICO_MODE`, `MICO_WEB` (`0` — выключить),
 `MICO_WIDTH`, `MICO_TIMESTAMPS=0` (без времени), `NO_COLOR`.
 Сессии пишутся в `$XDG_STATE_HOME/mico/sessions` (по умолчанию `~/.local/state/mico/sessions`).
+Удалить старую сессию можно командой `/delete` в REPL или вручную через `rm`.
 
 ## Инструменты
 

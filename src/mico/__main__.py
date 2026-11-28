@@ -34,6 +34,7 @@ from .session import (
     append_message,
     check_workspace,
     create_session,
+    delete_session,
     list_sessions,
     load_session,
 )
@@ -438,6 +439,14 @@ def _tokens(messages: list[dict], usage: dict, profile: Profile) -> None:
         )
 
 
+def _workspace_sessions(config: Config, workspace: Path) -> list[Session]:
+    return [
+        session
+        for session in list_sessions(config.session_dir)
+        if session.workspace == str(workspace)
+    ]
+
+
 def _resume(
     config: Config,
     context: ToolContext,
@@ -446,11 +455,7 @@ def _resume(
     ui: UI,
 ) -> Session | None:
     workspace = context.workspace
-    sessions = [
-        session
-        for session in list_sessions(config.session_dir)
-        if session.workspace == str(workspace)
-    ]
+    sessions = _workspace_sessions(config, workspace)
     if not argument:
         if not sessions:
             print("Сессий для этой папки нет.")
@@ -496,12 +501,66 @@ def _resume(
     return loaded
 
 
+def _delete(
+    config: Config,
+    workspace: Path,
+    active: Session | None,
+    argument: str,
+    ui: UI,
+) -> None:
+    sessions = _workspace_sessions(config, workspace)
+    if not argument:
+        if not sessions:
+            print("Сессий для этой папки нет.")
+            return
+        print("Сессии для текущей папки:")
+        for number, session in enumerate(sessions, 1):
+            mark = (
+                " (текущая)"
+                if active is not None and session.path == active.path
+                else ""
+            )
+            print(
+                f"  {number}. {session.id} — {session.created_at} "
+                f"({session.profile}/{session.model}){mark}"
+            )
+        print("Удалить: /delete <номер> или /delete <id>")
+        return
+
+    chosen = None
+    if argument.isdigit():
+        number = int(argument)
+        if 1 <= number <= len(sessions):
+            chosen = sessions[number - 1]
+    if chosen is None:
+        for session in sessions:
+            if session.id == argument or session.id.startswith(argument):
+                chosen = session
+                break
+    if chosen is None:
+        print("Сессия не найдена.")
+        return
+    if active is not None and chosen.path == active.path:
+        print("Это текущая сессия. Сначала /new.")
+        return
+    if not _confirm_interactive(f"Удалить сессию {chosen.id}?", ui):
+        print("Удаление отменено.")
+        return
+    try:
+        delete_session(chosen)
+    except SessionError as error:
+        ui.error(f"Ошибка: {error}")
+        return
+    print(f"Удалена сессия {chosen.id}")
+
+
 def _print_help() -> None:
     print(
         "Команды:\n"
         "  /exit, /quit     — выйти; сессия сохранена, продолжить: /resume <номер>\n"
         "  /new             — начать новую сессию; старая остаётся на диске\n"
         "  /resume [номер]  — показать сессии или загрузить выбранную\n"
+        "  /delete [номер]  — удалить сессию этой папки (с подтверждением)\n"
         "  /mode [plan|build] — показать или переключить режим\n"
         "  /tokens          — оценка истории и расход последнего ответа\n"
         "  /help            — эта справка"
@@ -591,6 +650,10 @@ def _run_repl(
             if loaded is not None:
                 session = loaded
                 last_usage = {}
+            continue
+        if text == "/delete" or text.startswith("/delete "):
+            argument = text[len("/delete") :].strip()
+            _delete(config, workspace, session, argument, ui)
             continue
         if text == "/mode" or text.startswith("/mode "):
             argument = text[len("/mode") :].strip()

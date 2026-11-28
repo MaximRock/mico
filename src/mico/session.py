@@ -79,6 +79,15 @@ def append_message(session: Session, message: dict) -> None:
     session.messages.append(message)
 
 
+def delete_session(session: Session) -> None:
+    try:
+        session.path.unlink()
+    except OSError as error:
+        raise SessionError(
+            f"Не могу удалить сессию {session.path}: {error}"
+        ) from error
+
+
 def list_sessions(session_dir: Path) -> list[Session]:
     if not session_dir.exists():
         return []

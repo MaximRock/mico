@@ -28,7 +28,7 @@ from mico.__main__ import (
 )
 from mico.config import Config, ConfigError, Profile
 from mico.llm import LLMError
-from mico.session import load_session
+from mico.session import create_session, list_sessions, load_session
 from mico.themes import get_theme
 from mico.tools import ToolContext, default_tools, system_prompt, tool_schemas
 from mico.ui import UI, make_ui
@@ -431,6 +431,7 @@ class TestReplCommands(unittest.TestCase):
             self.assertEqual(result, 0)
             self.assertIn("/new", output)
             self.assertIn("/resume", output)
+            self.assertIn("/delete", output)
             self.assertIn("Продолжить: /resume", output)
 
     def test_new_starts_fresh_session_and_keeps_old(self):
@@ -505,6 +506,125 @@ class TestReplCommands(unittest.TestCase):
 
             self.assertEqual(result, 0)
             self.assertIn("Сессий для этой папки нет.", output)
+
+    def test_delete_lists_sessions_and_removes_by_number(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            config, profile, ui = self._setup(workspace)
+            create_session(config.session_dir, workspace, profile)
+            create_session(config.session_dir, workspace, profile)
+            newest, other = list_sessions(config.session_dir)
+
+            with patch("builtins.input", return_value="y"):
+                result, output = self._run(
+                    config,
+                    profile,
+                    workspace,
+                    ui,
+                    [("/delete", None), ("/delete 1", None), ("/exit", None)],
+                    self._fake_ask([]),
+                )
+
+            self.assertEqual(result, 0)
+            self.assertIn("Сессии для текущей папки:", output)
+            self.assertIn("Удалить: /delete <номер> или /delete <id>", output)
+            self.assertIn(f"Удалена сессия {newest.id}", output)
+            remaining = list_sessions(config.session_dir)
+            self.assertEqual([session.id for session in remaining], [other.id])
+
+    def test_delete_by_id_prefix(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            config, profile, ui = self._setup(workspace)
+            session = create_session(config.session_dir, workspace, profile)
+            prefix = session.id[:8]
+
+            with patch("builtins.input", return_value="y"):
+                result, output = self._run(
+                    config,
+                    profile,
+                    workspace,
+                    ui,
+                    [(f"/delete {prefix}", None), ("/exit", None)],
+                    self._fake_ask([]),
+                )
+
+            self.assertEqual(result, 0)
+            self.assertIn(f"Удалена сессия {session.id}", output)
+            self.assertEqual(list(config.session_dir.glob("*.jsonl")), [])
+
+    def test_delete_declined_keeps_session(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            config, profile, ui = self._setup(workspace)
+            session = create_session(config.session_dir, workspace, profile)
+
+            with patch("builtins.input", return_value="n"):
+                result, output = self._run(
+                    config,
+                    profile,
+                    workspace,
+                    ui,
+                    [(f"/delete {session.id}", None), ("/exit", None)],
+                    self._fake_ask([]),
+                )
+
+            self.assertEqual(result, 0)
+            self.assertIn("Удаление отменено.", output)
+            self.assertTrue(session.path.exists())
+
+    def test_delete_active_session_refused(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            config, profile, ui = self._setup(workspace)
+            result, output = self._run(
+                config,
+                profile,
+                workspace,
+                ui,
+                [("привет", None), ("/delete 1", None), ("/exit", None)],
+                self._fake_ask([]),
+            )
+
+            self.assertEqual(result, 0)
+            self.assertIn("Это текущая сессия. Сначала /new.", output)
+            self.assertEqual(len(list(config.session_dir.glob("*.jsonl"))), 1)
+
+    def test_delete_unknown_number_reports_not_found(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            config, profile, ui = self._setup(workspace)
+            create_session(config.session_dir, workspace, profile)
+            result, output = self._run(
+                config,
+                profile,
+                workspace,
+                ui,
+                [("/delete 99", None), ("/exit", None)],
+                self._fake_ask([]),
+            )
+
+            self.assertEqual(result, 0)
+            self.assertIn("Сессия не найдена.", output)
+            self.assertEqual(len(list(config.session_dir.glob("*.jsonl"))), 1)
+
+    def test_delete_hides_other_workspace_sessions(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            config, profile, ui = self._setup(workspace)
+            create_session(config.session_dir, workspace / "other", profile)
+            result, output = self._run(
+                config,
+                profile,
+                workspace,
+                ui,
+                [("/delete", None), ("/exit", None)],
+                self._fake_ask([]),
+            )
+
+            self.assertEqual(result, 0)
+            self.assertIn("Сессий для этой папки нет.", output)
+            self.assertEqual(len(list(config.session_dir.glob("*.jsonl"))), 1)
 
     def test_mode_switches_tools_and_system_prompt(self):
         with tempfile.TemporaryDirectory() as temporary:
