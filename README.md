@@ -1,7 +1,7 @@
 # mico
 
-Терминальный кодинг-агент для малых локальных моделей (7–30B) на слабом железе.
-Короткий системный промпт, до пяти инструментов, жёсткий бюджет контекста и
+Терминальный кодинг-агент для малых локальных моделей (7–35B) на слабом железе.
+Короткий системный промпт, до семи инструментов, жёсткий бюджет контекста и
 защита от циклов. Стек: Python 3, `requests`, стандартная библиотека.
 
 ## Запуск
@@ -10,7 +10,7 @@
 
 ```bash
 HSA_OVERRIDE_GFX_VERSION=10.3.0 llama-server \
-  --model /home/max/models/qwen3-coder-30b/Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf \
+  --model /home/max/models/ornith-1.5-35b/Ornith-1.5-35B-Q4_K_M.gguf \
   --host 127.0.0.1 --port 8080 \
   --ctx-size 16384 --parallel 1 --n-gpu-layers 99 \
   --cpu-moe --cache-type-k q8_0 --cache-type-v q8_0 \
@@ -109,7 +109,7 @@ nix profile install github:MaximRock/mico
 
 ```json
 {
-  "default_profile": "qwen3-coder-30b",
+  "default_profile": "ornith-35b",
   "theme": "terminal",
   "mode": "plan",
   "web": true,

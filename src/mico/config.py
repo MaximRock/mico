@@ -7,7 +7,7 @@ from pathlib import Path
 
 from .themes import DEFAULT_THEME, ThemeError, get_theme
 
-DEFAULT_PROFILE = "qwen3-coder-30b"
+DEFAULT_PROFILE = "ornith-35b"
 DEFAULT_BASE_URL = "http://127.0.0.1:8080/v1"
 DEFAULT_TEMPLATE_KWARGS = {"enable_thinking": False}
 MODES = ("plan", "build")
@@ -51,6 +51,7 @@ class Config:
 
 def default_profiles() -> dict[str, Profile]:
     return {
+        "ornith-35b": Profile(name="ornith-35b"),
         "qwen35-9b": Profile(
             name="qwen35-9b",
             max_tokens=1024,
