@@ -259,6 +259,122 @@ def short_model_name(model_name: str) -> str:
     return short or model_name
 
 
+_LANG_ALIASES = {
+    "python": "python",
+    "py": "python",
+    "javascript": "js",
+    "js": "js",
+    "typescript": "ts",
+    "ts": "ts",
+    "css": "css",
+}
+
+_CODE_KEYWORDS = {
+    "python": {
+        "def", "class", "import", "from", "return", "if", "else", "elif",
+        "for", "while", "try", "except", "with", "as", "True", "False",
+        "None", "and", "or", "not", "in", "is", "lambda", "yield",
+        "break", "continue", "pass", "raise", "assert", "del", "global",
+        "nonlocal", "async", "await",
+    },
+    "js": {
+        "function", "const", "let", "var", "if", "else", "for", "while",
+        "do", "while", "try", "catch", "finally", "throw", "return",
+        "typeof", "instanceof", "new", "delete", "in", "of",
+        "true", "false", "null", "undefined", "this", "class",
+        "extends", "import", "export", "default", "switch", "case",
+        "break", "continue", "async", "await", "yield",
+    },
+    "ts": {
+        "function", "const", "let", "var", "if", "else", "for", "while",
+        "do", "while", "try", "catch", "finally", "throw", "return",
+        "typeof", "instanceof", "new", "delete", "in", "of",
+        "true", "false", "null", "undefined", "this", "class",
+        "extends", "import", "export", "default", "switch", "case",
+        "break", "continue", "async", "await", "yield",
+        "interface", "type", "enum", "namespace", "module", "declare",
+        "public", "private", "protected", "readonly", "static", "abstract",
+        "implements", "any", "void", "never", "unknown",
+        "string", "number", "boolean", "object", "symbol", "bigint",
+    },
+    "css": {
+        "@media", "@import", "@font-face", "@keyframes", "@supports",
+        "@page", "@charset", "@namespace", "@layer", "@container",
+        "@viewport",
+    },
+}
+
+_CODE_STRINGS = {
+    "python": [r'"([^"\\]*(?:\\.[^"\\]*)*)"', r"'([^'\\]*(?:\\.[^'\\]*)*)'"],
+    "js": [
+        r'"([^"\\]*(?:\\.[^"\\]*)*)"',
+        r"'([^'\\]*(?:\\.[^'\\]*)*)'",
+        r"`([^`\\]*(?:\\.[^`\\]*)*)`",
+    ],
+    "ts": [
+        r'"([^"\\]*(?:\\.[^"\\]*)*)"',
+        r"'([^'\\]*(?:\\.[^'\\]*)*)'",
+        r"`([^`\\]*(?:\\.[^`\\]*)*)`",
+    ],
+    "css": [r'"([^"\\]*(?:\\.[^"\\]*)*)"', r"'([^'\\]*(?:\\.[^'\\]*)*)'"],
+}
+
+_CODE_NUMBERS = {
+    "python": r"\b\d+(?:\.\d+)?\b",
+    "js": r"\b\d+(?:\.\d+)?\b",
+    "ts": r"\b\d+(?:\.\d+)?\b",
+    "css": r"\b\d+(?:\.\d+)?(?:px|em|rem|%|ex|ch|vw|vh|vmin|vmax|pt|pc|in|cm|mm|s|ms|deg|rad|grad|turn)?\b",
+}
+
+_CODE_OPERATORS = {
+    "python": r"[\[\]{}(),:;+\-*/%<>=!&|^~@.]",
+    "js": r"[\[\]{}(),:;+\-*/%<>=!&|^~@.]",
+    "ts": r"[\[\]{}(),:;+\-*/%<>=!&|^~@.]",
+    "css": r"[\[\]{}(),:;+\-*/%<>=!&|^~@.]",
+}
+
+_CODE_FUNCTIONS = {
+    "python": r"\b([A-Za-z_]\w*)\s*\(",
+    "js": r"\b([A-Za-z_$]\w*)\s*\(",
+    "ts": r"\b([A-Za-z_$]\w*)\s*\(",
+    "css": None,
+}
+
+_CODE_PROPS = {
+    "css": r"\b([a-zA-Z_][a-zA-Z0-9-]*)\s*:",
+}
+
+_CODE_COMMENTS = {
+    "python": {"line": "#", "block": None},
+    "js": {"line": "//", "block": ("/*", "*/")},
+    "ts": {"line": "//", "block": ("/*", "*/")},
+    "css": {"line": None, "block": ("/*", "*/")},
+}
+
+_CODE_COLORS = {
+    "keyword": "code_keyword",
+    "string": "code_string",
+    "number": "code_number",
+    "operator": "code_operator",
+    "function": "code_function",
+    "comment": "code_comment",
+}
+
+_CODE_CONFIGS = {
+    name: {
+        "keywords": _CODE_KEYWORDS[name],
+        "strings": _CODE_STRINGS[name],
+        "numbers": _CODE_NUMBERS[name],
+        "operators": _CODE_OPERATORS[name],
+        "functions": _CODE_FUNCTIONS[name],
+        "props": _CODE_PROPS.get(name),
+        "comment": _CODE_COMMENTS[name],
+        "colors": _CODE_COLORS,
+    }
+    for name in _LANG_ALIASES.values()
+}
+
+
 @dataclass
 class UI:
     theme: Theme
@@ -335,11 +451,18 @@ class UI:
         width = self._line_width()
         inner = max(1, width - 4)
         for segment in self._split_code_blocks(body):
-            code = segment["type"] == "code"
-            color = self.theme.muted if code else self.theme.text
-            for line in wrap_text(segment["content"], inner):
-                content = paint(line, color, self.color, self.truecolor)
-                print(f"{bar}{content}", file=self.stream)
+            if segment["type"] == "code":
+                for source_line in wrap_text(segment["content"], inner):
+                    highlighted = self._highlight_code(
+                        source_line, segment.get("lang", "")
+                    )[0]
+                    print(f"{bar}{highlighted}", file=self.stream)
+            else:
+                for line in wrap_text(segment["content"], inner):
+                    content = paint(
+                        line, self.theme.text, self.color, self.truecolor
+                    )
+                    print(f"{bar}{content}", file=self.stream)
 
     def user_message(self, text: str, timestamp: str) -> None:
         if self.plain:
@@ -413,41 +536,128 @@ class UI:
             segments.append({"type": "text", "content": text[position:]})
         return segments or [{"type": "text", "content": text}]
 
-    def _highlight_code(self, code: str, lang: str) -> list[str]:
-        if lang not in {"python", "py", ""}:
-            return [code]
-        keywords = {
-            "def", "class", "import", "from", "return", "if", "else", "elif",
-            "for", "while", "try", "except", "with", "as", "True", "False",
-            "None", "and", "or", "not", "in", "is", "lambda", "yield",
-            "break", "continue", "pass", "raise", "assert", "del", "global",
-            "nonlocal", "async", "await",
-        }
-        lines: list[str] = []
-        for line in code.split("\n"):
-            highlighted = line
-            for keyword in sorted(keywords, key=len, reverse=True):
-                highlighted = re.sub(
-                    rf"\b{re.escape(keyword)}\b",
-                    self._paint(keyword, self.theme.code_keyword),
-                    highlighted,
+    def _lang_key(self, lang: str) -> str | None:
+        if not lang:
+            return "python"
+        return _LANG_ALIASES.get(lang.lower())
+
+    def _theme_color(self, cfg: dict, name: str) -> str:
+        return getattr(self.theme, cfg["colors"][name])
+
+    def _paint_code_tokens(self, code: str, cfg: dict) -> str:
+        # Последовательный обход строки слева направо. Каждый фрагмент окрашивается
+        # не более одного раза, уже окрашенные ANSI-последовательности не затрагиваются.
+        # Приоритет: строки, ключевые слова, числа, функции, свойства, операторы.
+        patterns: list[tuple[re.Pattern[str], str]] = []
+        for pat in cfg["strings"]:
+            patterns.append((re.compile(pat), "string"))
+        for keyword in sorted(cfg["keywords"], key=len, reverse=True):
+            patterns.append((re.compile(rf"\b{re.escape(keyword)}\b"), "keyword"))
+        if cfg["numbers"]:
+            patterns.append((re.compile(cfg["numbers"]), "number"))
+        if cfg["functions"]:
+            patterns.append((re.compile(cfg["functions"]), "function"))
+        if cfg["props"]:
+            patterns.append((re.compile(cfg["props"]), "function"))
+        if cfg["operators"]:
+            patterns.append((re.compile(cfg["operators"]), "operator"))
+
+        result: list[str] = []
+        i = 0
+        n = len(code)
+        while i < n:
+            matched = False
+            for regex, color_name in patterns:
+                m = regex.match(code, i)
+                if not m:
+                    continue
+                if color_name == "function" and m.lastindex and m.lastindex >= 1:
+                    name_start = m.start(1)
+                    name_end = m.end(1)
+                    if name_start > i:
+                        result.append(code[i:name_start])
+                    result.append(
+                        self._paint(
+                            m.group(1), self._theme_color(cfg, color_name)
+                        )
+                    )
+                    i = name_end
+                else:
+                    if m.start() > i:
+                        result.append(code[i : m.start()])
+                    result.append(
+                        self._paint(m.group(0), self._theme_color(cfg, color_name))
+                    )
+                    i = m.end()
+                matched = True
+                break
+            if not matched:
+                result.append(code[i])
+                i += 1
+        return "".join(result)
+
+    def _highlight_line(
+        self, line: str, cfg: dict, in_block: bool
+    ) -> tuple[str, bool]:
+        comment = cfg["comment"]
+        block = comment["block"]
+        line_c = comment["line"]
+        comment_color = self._theme_color(cfg, "comment")
+
+        # Продолжение блочного комментария с предыдущей строки.
+        if in_block:
+            end_idx = line.find(block[1])
+            if end_idx < 0:
+                return self._paint(line, comment_color), True
+            end = end_idx + len(block[1])
+            rest = line[end:]
+            return (
+                self._paint(line[:end], comment_color)
+                + self._paint_code_tokens(rest, cfg)
+            ), False
+
+        # Блочный комментарий /* ... */ на текущей строке.
+        if block:
+            start_idx = line.find(block[0])
+            if start_idx >= 0:
+                end_idx = line.find(block[1], start_idx + len(block[0]))
+                if end_idx < 0:
+                    before = line[:start_idx]
+                    return (
+                        self._paint_code_tokens(before, cfg)
+                        + self._paint(line[start_idx:], comment_color)
+                    ), True
+                before = line[:start_idx]
+                painted_block = self._paint(
+                    line[start_idx : end_idx + len(block[1])], comment_color
                 )
-            highlighted = re.sub(
-                r'"([^"\\]*(?:\\.[^"\\]*)*)"',
-                lambda m: self._paint(m.group(0), self.theme.code_string),
-                highlighted,
-            )
-            highlighted = re.sub(
-                r"'([^'\\]*(?:\\.[^'\\]*)*)'",
-                lambda m: self._paint(m.group(0), self.theme.code_string),
-                highlighted,
-            )
-            comment_match = re.search(r"#.*$", highlighted)
-            if comment_match:
-                start = comment_match.start()
-                before = highlighted[:start]
-                comment = highlighted[start:]
-                highlighted = before + self._paint(comment, self.theme.code_comment)
+                after = line[end_idx + len(block[1]) :]
+                return (
+                    self._paint_code_tokens(before, cfg)
+                    + painted_block
+                    + self._paint_code_tokens(after, cfg)
+                ), False
+
+        # Строчный комментарий // или #.
+        if line_c:
+            idx = line.find(line_c)
+            if idx >= 0:
+                code_part = self._paint_code_tokens(line[:idx], cfg)
+                painted_comment = self._paint(line[idx:], comment_color)
+                return code_part + painted_comment, False
+
+        # Обычный код без комментариев.
+        return self._paint_code_tokens(line, cfg), False
+
+    def _highlight_code(self, code: str, lang: str) -> list[str]:
+        key = self._lang_key(lang)
+        if key is None:
+            return [code]
+        cfg = _CODE_CONFIGS[key]
+        lines: list[str] = []
+        in_block = False
+        for line in code.split("\n"):
+            highlighted, in_block = self._highlight_line(line, cfg, in_block)
             lines.append(highlighted)
         return lines
 

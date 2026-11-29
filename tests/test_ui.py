@@ -501,6 +501,56 @@ class TestUI(unittest.TestCase):
         lines = ui._highlight_code("x = 1  # комментарий", "python")
         self.assertIn("\x1b[38;2;92;99;112m", lines[0])
 
+    def test_highlight_code_js_keywords(self):
+        ui = UI(get_theme("terminal"), color=True, truecolor=True, width=40)
+        lines = ui._highlight_code(
+            'const x = 1;\nfunction foo() { return x; }', "js"
+        )
+        self.assertIn("\x1b[38;2;198;120;221mconst\x1b[0m", lines[0])
+        self.assertIn("\x1b[38;2;198;120;221mfunction\x1b[0m", lines[1])
+        self.assertIn("\x1b[38;2;198;120;221mreturn\x1b[0m", lines[1])
+
+    def test_highlight_code_js_strings_and_comments(self):
+        ui = UI(get_theme("terminal"), color=True, truecolor=True, width=40)
+        lines = ui._highlight_code(
+            'let s = "hi";  // заметка', "javascript"
+        )
+        self.assertIn("\x1b[38;2;152;195;121m", lines[0])
+        self.assertIn("\x1b[38;2;92;99;112m", lines[0])
+
+    def test_highlight_code_ts_keywords(self):
+        ui = UI(get_theme("terminal"), color=True, truecolor=True, width=40)
+        lines = ui._highlight_code(
+            "interface Foo {\n  name: string;\n}", "typescript"
+        )
+        self.assertIn("\x1b[38;2;198;120;221minterface\x1b[0m", lines[0])
+        self.assertIn("\x1b[38;2;198;120;221mstring\x1b[0m", lines[1])
+
+    def test_highlight_code_css_properties_and_comments(self):
+        ui = UI(get_theme("terminal"), color=True, truecolor=True, width=40)
+        lines = ui._highlight_code(
+            "body {\n  color: red;  /* заметка */\n}", "css"
+        )
+        self.assertIn("\x1b[38;2;97;175;239mcolor\x1b[0m", lines[1])
+        self.assertIn("\x1b[38;2;92;99;112m", lines[1])
+
+    def test_highlight_code_unknown_lang_unchanged(self):
+        ui = UI(get_theme("terminal"), color=True, truecolor=True, width=40)
+        lines = ui._highlight_code("hello world", "cobol")
+        self.assertEqual(lines, ["hello world"])
+
+    def test_highlight_code_disabled_color(self):
+        ui = UI(get_theme("terminal"), color=False, width=40)
+        lines = ui._highlight_code("def foo(): return 1", "python")
+        self.assertEqual(lines, ["def foo(): return 1"])
+
+    def test_line_theme_code_is_highlighted(self):
+        output = io.StringIO()
+        ui = UI(get_theme("line"), color=True, truecolor=True, stream=output, width=40)
+        ui.assistant("Код:\n```js\nconst x = 1;\n```")
+        text = output.getvalue()
+        self.assertIn("\x1b[38;2;198;120;221mconst\x1b[0m", text)
+
     def test_assistant_with_code_block(self):
         output = io.StringIO()
         ui = UI(get_theme("terminal"), color=False, stream=output, width=40)
