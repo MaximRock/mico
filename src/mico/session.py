@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import json
+import os
 import secrets
+import tempfile
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
 from .config import Profile
+
+NAME_LIMIT = 60
 
 
 class SessionError(Exception):
@@ -21,6 +25,7 @@ class Session:
     profile: str
     model: str
     created_at: str
+    name: str = ""
     messages: list[dict] = field(default_factory=list)
 
 
@@ -34,7 +39,7 @@ def _new_id() -> str:
 
 
 def _meta(session: Session) -> dict:
-    return {
+    meta = {
         "type": "meta",
         "id": session.id,
         "created_at": session.created_at,
@@ -42,6 +47,90 @@ def _meta(session: Session) -> dict:
         "profile": session.profile,
         "model": session.model,
     }
+    if session.name:
+        meta["name"] = session.name
+    return meta
+
+
+def validate_name(name: str) -> str:
+    clean = name.strip()
+    if not clean:
+        raise SessionError("Имя сессии не может быть пустым.")
+    if len(clean) > NAME_LIMIT:
+        raise SessionError(
+            f"Имя сессии слишком длинное: максимум {NAME_LIMIT} символов."
+        )
+    if any(not char.isprintable() for char in clean):
+        raise SessionError(
+            "В имени сессии нельзя использовать переводы строк "
+            "и управляющие символы."
+        )
+    return clean
+
+
+def _write_atomic(path: Path, content: str) -> None:
+    try:
+        descriptor, temporary = tempfile.mkstemp(
+            prefix=f".{path.name}.", dir=path.parent
+        )
+    except OSError as error:
+        raise SessionError(
+            f"Не могу переименовать сессию {path}: {error}"
+        ) from error
+    temporary_path = Path(temporary)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        try:
+            os.chmod(temporary_path, path.stat().st_mode)
+        except OSError:
+            pass
+        os.replace(temporary_path, path)
+    except OSError as error:
+        try:
+            temporary_path.unlink()
+        except OSError:
+            pass
+        raise SessionError(
+            f"Не могу переименовать сессию {path}: {error}"
+        ) from error
+
+
+def _write_name(session: Session, name: str) -> None:
+    try:
+        lines = session.path.read_text(encoding="utf-8").splitlines(keepends=True)
+    except OSError as error:
+        raise SessionError(
+            f"Не могу прочитать сессию {session.path}: {error}"
+        ) from error
+    updated = False
+    for index, line in enumerate(lines):
+        if not line.strip():
+            continue
+        try:
+            item = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(item, dict) and item.get("type") == "meta":
+            if name:
+                item["name"] = name
+            else:
+                item.pop("name", None)
+            lines[index] = json.dumps(item, ensure_ascii=False) + "\n"
+            updated = True
+            break
+    if not updated:
+        raise SessionError(f"Сессия {session.path}: нет meta-строки")
+    _write_atomic(session.path, "".join(lines))
+    session.name = name
+
+
+def rename_session(session: Session, name: str) -> None:
+    _write_name(session, validate_name(name))
+
+
+def clear_session_name(session: Session) -> None:
+    _write_name(session, "")
 
 
 def create_session(session_dir: Path, workspace: Path, profile: Profile) -> Session:
@@ -109,6 +198,7 @@ def list_sessions(session_dir: Path) -> list[Session]:
                 profile=str(meta.get("profile") or ""),
                 model=str(meta.get("model") or ""),
                 created_at=str(meta.get("created_at") or ""),
+                name=str(meta.get("name") or ""),
             )
         )
     result.sort(key=lambda session: session.path.name, reverse=True)
@@ -149,6 +239,7 @@ def load_session(path: Path) -> Session:
         profile=str(meta.get("profile") or ""),
         model=str(meta.get("model") or ""),
         created_at=str(meta.get("created_at") or ""),
+        name=str(meta.get("name") or ""),
         messages=messages,
     )
 

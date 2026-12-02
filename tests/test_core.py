@@ -12,10 +12,12 @@ from mico.session import (
     SessionError,
     append_message,
     check_workspace,
+    clear_session_name,
     create_session,
     delete_session,
     list_sessions,
     load_session,
+    rename_session,
 )
 
 PROFILE = Profile(
@@ -536,6 +538,87 @@ class TestSession(unittest.TestCase):
         with self.assertRaises(SessionError):
             check_workspace(second, self.workspace)
         check_workspace(first, self.workspace)
+
+    def test_create_without_name(self):
+        session = create_session(self.directory, self.workspace, PROFILE)
+        meta = json.loads(session.path.read_text(encoding="utf-8").splitlines()[0])
+        self.assertNotIn("name", meta)
+        self.assertEqual(session.name, "")
+        self.assertEqual(load_session(session.path).name, "")
+
+    def test_rename_session_keeps_messages_and_persists_name(self):
+        session = create_session(self.directory, self.workspace, PROFILE)
+        append_message(session, {"role": "user", "content": "привет"})
+        append_message(session, {"role": "assistant", "content": "здравствуй"})
+
+        rename_session(session, "  python-codewars  ")
+
+        self.assertEqual(session.name, "python-codewars")
+        loaded = load_session(session.path)
+        self.assertEqual(loaded.name, "python-codewars")
+        self.assertEqual(
+            [message.get("content") for message in loaded.messages],
+            ["привет", "здравствуй"],
+        )
+        listed = list_sessions(self.directory)
+        self.assertEqual([item.name for item in listed], ["python-codewars"])
+
+    def test_rename_session_preserves_extra_meta_fields(self):
+        session = create_session(self.directory, self.workspace, PROFILE)
+        lines = session.path.read_text(encoding="utf-8").splitlines()
+        meta = json.loads(lines[0])
+        meta["custom"] = "keep"
+        session.path.write_text(
+            json.dumps(meta, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+
+        rename_session(session, "новое имя")
+
+        updated = json.loads(
+            session.path.read_text(encoding="utf-8").splitlines()[0]
+        )
+        self.assertEqual(updated["custom"], "keep")
+        self.assertEqual(updated["name"], "новое имя")
+
+    def test_clear_session_name_removes_meta_field(self):
+        session = create_session(self.directory, self.workspace, PROFILE)
+        append_message(session, {"role": "user", "content": "привет"})
+        rename_session(session, "python-codewars")
+
+        clear_session_name(session)
+
+        self.assertEqual(session.name, "")
+        loaded = load_session(session.path)
+        self.assertEqual(loaded.name, "")
+        meta = json.loads(
+            session.path.read_text(encoding="utf-8").splitlines()[0]
+        )
+        self.assertNotIn("name", meta)
+        self.assertEqual(
+            [message.get("content") for message in loaded.messages],
+            ["привет"],
+        )
+
+    def test_rename_session_rejects_bad_names(self):
+        session = create_session(self.directory, self.workspace, PROFILE)
+        cases = [
+            ("", "пустым"),
+            ("   ", "пустым"),
+            ("x" * 61, "длинное"),
+            ("a\nb", "переводы строк"),
+            ("a\x01b", "управляющие"),
+        ]
+        for name, pattern in cases:
+            with self.subTest(name=repr(name)):
+                with self.assertRaisesRegex(SessionError, pattern):
+                    rename_session(session, name)
+        self.assertEqual(load_session(session.path).name, "")
+
+    def test_rename_missing_session_reports_error(self):
+        session = create_session(self.directory, self.workspace, PROFILE)
+        session.path.unlink()
+        with self.assertRaisesRegex(SessionError, "Не могу прочитать сессию"):
+            rename_session(session, "имя")
 
     def test_delete_session(self):
         session = create_session(self.directory, self.workspace, PROFILE)

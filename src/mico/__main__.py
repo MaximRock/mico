@@ -33,10 +33,13 @@ from .session import (
     SessionError,
     append_message,
     check_workspace,
+    clear_session_name,
     create_session,
     delete_session,
     list_sessions,
     load_session,
+    rename_session,
+    validate_name,
 )
 from .tools import Tool, ToolContext, default_tools, run_tool, system_prompt, tool_schemas
 from .ui import COLOR_MODES, UI, make_ui
@@ -447,12 +450,139 @@ def _workspace_sessions(config: Config, workspace: Path) -> list[Session]:
     ]
 
 
+def resolve_session(sessions: list[Session], argument: str) -> Session:
+    if not argument:
+        raise SessionError("Сессия не найдена.")
+    if argument.isdigit():
+        number = int(argument)
+        if not 1 <= number <= len(sessions):
+            hint = ""
+            if len(argument) >= 4 and any(
+                session.id.startswith(argument) for session in sessions
+            ):
+                hint = " Похоже на префикс ID: добавь дефис или укажи полный ID."
+            raise SessionError(
+                f"Сессия не найдена. Нет сессии №{number}: "
+                f"всего {len(sessions)}.{hint}"
+            )
+        return sessions[number - 1]
+    exact = [session for session in sessions if session.id == argument]
+    if exact:
+        return exact[0]
+    by_name = [
+        session
+        for session in sessions
+        if session.name and session.name.casefold() == argument.casefold()
+    ]
+    if len(by_name) == 1:
+        return by_name[0]
+    if len(by_name) > 1:
+        raise SessionError(
+            "Неоднозначное имя: подходят "
+            + ", ".join(session.id for session in by_name)
+            + ". Уточни номер или ID."
+        )
+    matches = [
+        session for session in sessions if session.id.startswith(argument)
+    ]
+    if not matches:
+        raise SessionError("Сессия не найдена.")
+    if len(matches) > 1:
+        raise SessionError(
+            "Неоднозначный ID: подходят "
+            + ", ".join(session.id for session in matches)
+            + ". Уточни ID."
+        )
+    return matches[0]
+
+
+def _last_user_snippet(session: Session, limit: int = 48) -> str:
+    try:
+        loaded = load_session(session.path)
+    except SessionError:
+        return ""
+    for message in reversed(loaded.messages):
+        if message.get("role") != "user":
+            continue
+        content = message.get("content")
+        if not isinstance(content, str):
+            continue
+        clean = " ".join(content.split())
+        if not clean:
+            continue
+        if len(clean) > limit:
+            return clean[: limit - 1].rstrip() + "…"
+        return clean
+    return ""
+
+
+def _session_line(number: int, session: Session, active: Session | None) -> str:
+    line = (
+        f"  {number}. {session.id} — {session.created_at} "
+        f"({session.profile}/{session.model})"
+    )
+    if session.name:
+        line += f" — {session.name}"
+    snippet = _last_user_snippet(session)
+    if snippet:
+        line += f" — «{snippet}»"
+    else:
+        line += " — пусто"
+    if active is not None and session.path == active.path:
+        line += " (текущая)"
+    return line
+
+
+def _print_session_list(sessions: list[Session], active: Session | None) -> None:
+    print("Сессии для текущей папки:")
+    for number, session in enumerate(sessions, 1):
+        print(_session_line(number, session, active))
+
+
+PREVIEW_MESSAGES = 3
+PREVIEW_LIMIT = 200
+
+
+def _last_text_messages(
+    messages: list[dict], limit: int = PREVIEW_MESSAGES
+) -> list[tuple[str, str]]:
+    result: list[tuple[str, str]] = []
+    for message in reversed(messages):
+        role = message.get("role")
+        if role not in {"user", "assistant"}:
+            continue
+        content = message.get("content")
+        if not isinstance(content, str):
+            continue
+        text = " ".join(content.split())
+        if not text:
+            continue
+        if len(text) > PREVIEW_LIMIT:
+            text = text[: PREVIEW_LIMIT - 1].rstrip() + "…"
+        result.append((role, text))
+        if len(result) >= limit:
+            break
+    result.reverse()
+    return result
+
+
+def _print_session_preview(messages: list[dict]) -> None:
+    preview = _last_text_messages(messages)
+    if not preview:
+        print("Текстовых сообщений нет.")
+        return
+    print("Последние сообщения:")
+    for role, text in preview:
+        print(f"  {role.upper()}: {text}")
+
+
 def _resume(
     config: Config,
     context: ToolContext,
     messages: list[dict],
     argument: str,
     ui: UI,
+    active: Session | None = None,
 ) -> Session | None:
     workspace = context.workspace
     sessions = _workspace_sessions(config, workspace)
@@ -460,28 +590,23 @@ def _resume(
         if not sessions:
             print("Сессий для этой папки нет.")
             return None
-        print("Сессии для текущей папки:")
-        for number, session in enumerate(sessions, 1):
-            print(
-                f"  {number}. {session.id} — {session.created_at} "
-                f"({session.profile}/{session.model})"
-            )
-        print("Загрузить: /resume <номер>")
+        _print_session_list(sessions, active)
+        print("Загрузить: /resume <номер>, <ID> или <имя>")
         return None
 
-    chosen = None
-    if argument.isdigit():
-        number = int(argument)
-        if 1 <= number <= len(sessions):
-            chosen = sessions[number - 1]
-    if chosen is None:
-        for session in list_sessions(config.session_dir):
-            if session.id == argument or session.id.startswith(argument):
-                chosen = session
-                break
-    if chosen is None:
-        print("Сессия не найдена.")
+    try:
+        chosen = resolve_session(sessions, argument)
+    except SessionError as error:
+        print(error)
         return None
+    if active is not None and chosen.path == active.path:
+        name = f" ({active.name})" if active.name else ""
+        print(
+            f"Это текущая сессия {active.id}{name}: история уже в памяти "
+            f"({len(active.messages)} сообщений)."
+        )
+        _print_session_preview(messages)
+        return active
     try:
         check_workspace(chosen, workspace)
         loaded = load_session(chosen.path)
@@ -497,7 +622,9 @@ def _resume(
         messages[0] = prompt
     else:
         messages.insert(0, prompt)
-    print(f"Загружена сессия {loaded.id}: {len(loaded.messages)} сообщений")
+    name = f" ({loaded.name})" if loaded.name else ""
+    print(f"Загружена сессия {loaded.id}{name}: {len(loaded.messages)} сообщений")
+    _print_session_preview(loaded.messages)
     return loaded
 
 
@@ -513,32 +640,14 @@ def _delete(
         if not sessions:
             print("Сессий для этой папки нет.")
             return
-        print("Сессии для текущей папки:")
-        for number, session in enumerate(sessions, 1):
-            mark = (
-                " (текущая)"
-                if active is not None and session.path == active.path
-                else ""
-            )
-            print(
-                f"  {number}. {session.id} — {session.created_at} "
-                f"({session.profile}/{session.model}){mark}"
-            )
-        print("Удалить: /delete <номер> или /delete <id>")
+        _print_session_list(sessions, active)
+        print("Удалить: /delete <номер>, <ID> или <имя>")
         return
 
-    chosen = None
-    if argument.isdigit():
-        number = int(argument)
-        if 1 <= number <= len(sessions):
-            chosen = sessions[number - 1]
-    if chosen is None:
-        for session in sessions:
-            if session.id == argument or session.id.startswith(argument):
-                chosen = session
-                break
-    if chosen is None:
-        print("Сессия не найдена.")
+    try:
+        chosen = resolve_session(sessions, argument)
+    except SessionError as error:
+        print(error)
         return
     if active is not None and chosen.path == active.path:
         print("Это текущая сессия. Сначала /new.")
@@ -554,13 +663,94 @@ def _delete(
     print(f"Удалена сессия {chosen.id}")
 
 
+def _check_session_name(
+    sessions: list[Session], chosen: Session, name: str
+) -> None:
+    if name.isdigit():
+        raise SessionError(
+            "Имя не может состоять только из цифр: это номер сессии."
+        )
+    if any(session.id.startswith(name) for session in sessions):
+        raise SessionError("Имя не может быть префиксом ID сессии.")
+    folded = name.casefold()
+    for session in sessions:
+        if session.path == chosen.path:
+            continue
+        if session.name and session.name.casefold() == folded:
+            raise SessionError(
+                f"Имя «{name}» уже занято сессией {session.id}."
+            )
+
+
+def _rename(
+    config: Config,
+    workspace: Path,
+    active: Session | None,
+    argument: str,
+) -> None:
+    sessions = _workspace_sessions(config, workspace)
+    if not argument:
+        print(
+            "Использование: /rename <имя> | "
+            "/rename <номер|ID|имя> <имя> | /rename ... -"
+        )
+        return
+
+    first, separator, rest = argument.partition(" ")
+    chosen: Session | None = None
+    name = argument
+    if separator:
+        target = (
+            first.isdigit()
+            or any(session.id == first for session in sessions)
+            or any(
+                session.name and session.name.casefold() == first.casefold()
+                for session in sessions
+            )
+        )
+        if target:
+            try:
+                chosen = resolve_session(sessions, first)
+            except SessionError as error:
+                print(error)
+                return
+            name = rest.strip()
+
+    if chosen is None:
+        chosen = active
+        if chosen is None:
+            print("Сначала начни сессию или укажи номер/ID.")
+            return
+    if not name:
+        print("Имя не указано. Пример: /rename 2 python-codewars")
+        return
+
+    try:
+        if name == "-":
+            clear_session_name(chosen)
+        else:
+            clean = validate_name(name)
+            _check_session_name(sessions, chosen, clean)
+            rename_session(chosen, clean)
+    except SessionError as error:
+        print(error)
+        return
+    if active is not None and chosen.path == active.path:
+        active.name = chosen.name
+    if name == "-":
+        print(f"Имя сессии {chosen.id} очищено.")
+    else:
+        print(f"Сессия {chosen.id} переименована: {chosen.name}")
+
+
 def _print_help() -> None:
     print(
         "Команды:\n"
-        "  /exit, /quit     — выйти; сессия сохранена, продолжить: /resume <номер>\n"
+        "  /exit, /quit     — выйти; сессия сохранена, продолжить: /resume <номер|ID|имя>\n"
         "  /new             — начать новую сессию; старая остаётся на диске\n"
-        "  /resume [номер]  — показать сессии или загрузить выбранную\n"
-        "  /delete [номер]  — удалить сессию этой папки (с подтверждением)\n"
+        "  /resume [номер|ID|имя] — показать сессии или загрузить выбранную\n"
+        "  /delete [номер|ID|имя] — удалить сессию этой папки (с подтверждением)\n"
+        "  /rename <имя>    — имя текущей сессии; /rename <номер|ID> <имя>; '-' сбросить\n"
         "  /mode [plan|build] — показать или переключить режим\n"
         "  /tokens          — оценка истории и расход последнего ответа\n"
         "  /help            — эта справка"
@@ -570,7 +760,11 @@ def _print_help() -> None:
 def _print_exit_hint(session: Session | None) -> None:
     if session is None or not session.messages:
         return
-    print(f"Сессия сохранена: {session.id}. Продолжить: /resume {session.id}")
+    name = f" ({session.name})" if session.name else ""
+    print(
+        f"Сессия сохранена: {session.id}{name}. "
+        f"Продолжить: /resume {session.id}"
+    )
 
 
 def _ensure_session(
@@ -646,7 +840,7 @@ def _run_repl(
             continue
         if text == "/resume" or text.startswith("/resume "):
             argument = text[len("/resume") :].strip()
-            loaded = _resume(config, context, messages, argument, ui)
+            loaded = _resume(config, context, messages, argument, ui, session)
             if loaded is not None:
                 session = loaded
                 last_usage = {}
@@ -654,6 +848,10 @@ def _run_repl(
         if text == "/delete" or text.startswith("/delete "):
             argument = text[len("/delete") :].strip()
             _delete(config, workspace, session, argument, ui)
+            continue
+        if text == "/rename" or text.startswith("/rename "):
+            argument = text[len("/rename") :].strip()
+            _rename(config, workspace, session, argument)
             continue
         if text == "/mode" or text.startswith("/mode "):
             argument = text[len("/mode") :].strip()
