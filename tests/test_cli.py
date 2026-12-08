@@ -36,7 +36,7 @@ from mico.session import (
     rename_session,
 )
 from mico.themes import get_theme
-from mico.tools import ToolContext, default_tools, system_prompt, tool_schemas
+from mico.tools import ToolContext, ToolError, default_tools, system_prompt, tool_schemas
 from mico.ui import UI, make_ui
 
 
@@ -101,6 +101,34 @@ class TestWebFlag(unittest.TestCase):
     def test_web_off(self):
         args = _build_parser().parse_args(["--no-web"])
         self.assertIs(args.web, False)
+
+
+class TestFeatureFlags(unittest.TestCase):
+    def test_defaults_are_none(self):
+        args = _build_parser().parse_args([])
+        self.assertIsNone(args.agents)
+        self.assertIsNone(args.ssh)
+        self.assertIsNone(args.mcp)
+        self.assertFalse(args.yes_remote)
+
+    def test_agents_flags(self):
+        self.assertIs(
+            _build_parser().parse_args(["--agents"]).agents, True
+        )
+        self.assertIs(
+            _build_parser().parse_args(["--no-agents"]).agents, False
+        )
+
+    def test_ssh_flags(self):
+        self.assertIs(_build_parser().parse_args(["--ssh"]).ssh, True)
+        self.assertIs(_build_parser().parse_args(["--no-ssh"]).ssh, False)
+
+    def test_mcp_flags(self):
+        self.assertIs(_build_parser().parse_args(["--mcp"]).mcp, True)
+        self.assertIs(_build_parser().parse_args(["--no-mcp"]).mcp, False)
+
+    def test_yes_remote(self):
+        self.assertTrue(_build_parser().parse_args(["--yes-remote"]).yes_remote)
 
 
 class TestHeaderModel(unittest.TestCase):
@@ -379,6 +407,7 @@ class TestReplCommands(unittest.TestCase):
     def _run(self, config, profile, workspace, ui, inputs, ask, context=None):
         output = io.StringIO()
         tool_context = context or ToolContext(workspace)
+        registry = default_tools(tool_context.mode)
         with patch("mico.__main__._enable_utf8_input", return_value=None), patch(
             "mico.__main__._read_line_for_ui", side_effect=inputs
         ), patch("mico.__main__._ask", side_effect=ask), redirect_stdout(output):
@@ -387,9 +416,9 @@ class TestReplCommands(unittest.TestCase):
                 config,
                 workspace,
                 False,
-                [],
+                tool_schemas(registry),
                 tool_context,
-                default_tools(tool_context.mode),
+                registry,
                 ui,
             )
         return result, output.getvalue()
@@ -439,7 +468,90 @@ class TestReplCommands(unittest.TestCase):
             self.assertIn("/resume", output)
             self.assertIn("/delete", output)
             self.assertIn("/rename", output)
+            self.assertIn("/tools", output)
             self.assertIn("Продолжить: /resume", output)
+
+    def test_tools_lists_active_groups_and_schema_budget(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            config, profile, ui = self._setup(workspace)
+            result, output = self._run(
+                config,
+                profile,
+                workspace,
+                ui,
+                [("/tools", None), ("/exit", None)],
+                self._fake_ask([]),
+            )
+
+            self.assertEqual(result, 0)
+            self.assertIn("Инструменты (7)", output)
+            self.assertIn(
+                "core: bash, grep, list_files, read_file, write_file", output
+            )
+            self.assertIn("web: fetch_url, web_search", output)
+            self.assertIn("схемы: ~", output)
+
+    def test_tools_in_plan_hides_write_tool(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            config, profile, ui = self._setup(workspace)
+            result, output = self._run(
+                config,
+                profile,
+                workspace,
+                ui,
+                [("/tools", None), ("/exit", None)],
+                self._fake_ask([]),
+                ToolContext(workspace, mode="plan"),
+            )
+
+            self.assertEqual(result, 0)
+            self.assertIn("Инструменты (6)", output)
+            self.assertIn(
+                "core: bash, grep, list_files, read_file", output
+            )
+            self.assertNotIn("write_file", output)
+
+    def test_tokens_shows_schema_estimate(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            config, profile, ui = self._setup(workspace)
+            result, output = self._run(
+                config,
+                profile,
+                workspace,
+                ui,
+                [("/tokens", None), ("/exit", None)],
+                self._fake_ask([]),
+            )
+
+            self.assertEqual(result, 0)
+            self.assertIn("оценка истории", output)
+            self.assertIn("схемы инструментов", output)
+            self.assertIn("всего", output)
+
+    def test_mode_stays_plan_when_schema_budget_fails(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            config, profile, ui = self._setup(workspace)
+            with patch(
+                "mico.__main__.check_schema_budget",
+                side_effect=ToolError("бюджет схем"),
+            ):
+                result, output = self._run(
+                    config,
+                    profile,
+                    workspace,
+                    ui,
+                    [("/mode build", None), ("/tools", None), ("/exit", None)],
+                    self._fake_ask([]),
+                    ToolContext(workspace, mode="plan"),
+                )
+
+            self.assertEqual(result, 0)
+            self.assertIn("Ошибка: бюджет схем", ui.err_stream.getvalue())
+            self.assertIn("Инструменты (6)", output)
 
     def test_rename_active_session_and_exit_hint_shows_name(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -1213,7 +1325,14 @@ class TestReplCommands(unittest.TestCase):
             self.assertEqual(seen[0][0], "plan")
             self.assertEqual(
                 seen[0][1],
-                ["fetch_url", "grep", "list_files", "read_file", "web_search"],
+                [
+                    "bash",
+                    "fetch_url",
+                    "grep",
+                    "list_files",
+                    "read_file",
+                    "web_search",
+                ],
             )
             self.assertIn("режиме plan", seen[0][2])
             self.assertEqual(seen[1][0], "build")

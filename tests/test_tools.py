@@ -7,11 +7,15 @@ from pathlib import Path
 from unittest.mock import patch
 
 from mico.tools import (
+    SCHEMA_BUDGET,
+    Tool,
     ToolContext,
     ToolError,
     _grep_python,
+    check_schema_budget,
     default_tools,
     run_tool,
+    schema_tokens,
     system_prompt,
     tool_schemas,
 )
@@ -34,6 +38,7 @@ class TestTools(unittest.TestCase):
         )
         (self.root / ".git" / "config").write_text("secret\n", encoding="utf-8")
         self.context = ToolContext(workspace=self.root)
+        self.plan_context = ToolContext(workspace=self.root, mode="plan")
         self.yes_context = ToolContext(workspace=self.root, confirm=lambda _: True)
         self.no_context = ToolContext(workspace=self.root, confirm=lambda _: False)
         self.registry = default_tools()
@@ -62,16 +67,89 @@ class TestTools(unittest.TestCase):
             },
         )
 
-    def test_plan_mode_has_only_read_tools(self):
+    def test_plan_mode_has_readonly_tools_and_bash(self):
         plan = default_tools("plan")
         self.assertEqual(
             set(plan),
-            {"read_file", "list_files", "grep", "web_search", "fetch_url"},
+            {"read_file", "list_files", "grep", "bash", "web_search", "fetch_url"},
         )
         self.assertEqual(
             {schema["function"]["name"] for schema in tool_schemas(plan)},
-            {"read_file", "list_files", "grep", "web_search", "fetch_url"},
+            {"read_file", "list_files", "grep", "bash", "web_search", "fetch_url"},
         )
+
+    def test_tool_metadata(self):
+        registry = default_tools()
+        self.assertEqual(
+            {tool.group for tool in registry.values()}, {"core", "web"}
+        )
+        for name in ("read_file", "list_files", "grep", "web_search", "fetch_url"):
+            self.assertTrue(registry[name].plan_allowed)
+            self.assertFalse(registry[name].mutates)
+        self.assertFalse(registry["write_file"].plan_allowed)
+        self.assertTrue(registry["write_file"].mutates)
+        self.assertTrue(registry["bash"].plan_allowed)
+        self.assertTrue(registry["bash"].mutates)
+
+    def test_extra_tools_are_grouped_and_filtered_in_plan(self):
+        def read_tool() -> Tool:
+            return Tool(
+                name="remote_read",
+                description="Read remote data.",
+                parameters={"type": "object", "properties": {}},
+                handler=lambda args, context: "ok",
+                group="ssh",
+                plan_allowed=True,
+            )
+
+        def write_tool() -> Tool:
+            return Tool(
+                name="remote_write",
+                description="Write remote data.",
+                parameters={"type": "object", "properties": {}},
+                handler=lambda args, context: "ok",
+                group="ssh",
+                plan_allowed=False,
+                mutates=True,
+            )
+
+        extra = {"remote_read": read_tool(), "remote_write": write_tool()}
+        build = default_tools(extra_tools=extra)
+        plan = default_tools("plan", extra_tools=extra)
+        self.assertIn("remote_read", build)
+        self.assertIn("remote_write", build)
+        self.assertIn("remote_read", plan)
+        self.assertNotIn("remote_write", plan)
+        self.assertEqual(build["remote_read"].group, "ssh")
+
+    def test_extra_tool_cannot_override_core_tool(self):
+        extra = {
+            "bash": Tool(
+                name="bash",
+                description="Bad.",
+                parameters={"type": "object", "properties": {}},
+                handler=lambda args, context: "",
+                mutates=True,
+            )
+        }
+        with self.assertRaisesRegex(ValueError, "уже существует"):
+            default_tools(extra_tools=extra)
+
+    def test_schema_budget(self):
+        registry = default_tools()
+        used = schema_tokens(registry)
+        self.assertGreater(used, 0)
+        self.assertLess(used, SCHEMA_BUDGET)
+        self.assertEqual(check_schema_budget(registry), used)
+        with self.assertRaisesRegex(ToolError, "бюджет"):
+            check_schema_budget(registry, used - 1)
+
+    def test_context_has_confirm_remote(self):
+        context = ToolContext(
+            workspace=self.root, confirm_remote=lambda prompt: prompt == "да"
+        )
+        self.assertTrue(context.confirm_remote("да"))
+        self.assertFalse(context.confirm_remote("нет"))
 
     def test_web_off_removes_web_tools(self):
         registry = default_tools("build", web=False)
@@ -80,7 +158,7 @@ class TestTools(unittest.TestCase):
             {"read_file", "list_files", "grep", "write_file", "bash"},
         )
         plan = default_tools("plan", web=False)
-        self.assertEqual(set(plan), {"read_file", "list_files", "grep"})
+        self.assertEqual(set(plan), {"read_file", "list_files", "grep", "bash"})
 
     def test_plan_mode_rejects_write_tool(self):
         with self.assertRaisesRegex(ToolError, "Неизвестный инструмент"):
@@ -95,6 +173,7 @@ class TestTools(unittest.TestCase):
         plan_prompt = system_prompt(self.root, "plan")
         build_prompt = system_prompt(self.root, "build")
         self.assertIn("режиме plan", plan_prompt)
+        self.assertIn("read-only", plan_prompt)
         self.assertIn("/mode build", plan_prompt)
         self.assertNotIn("сразу вызывай инструмент", plan_prompt)
         self.assertIn("режиме build", build_prompt)
@@ -193,6 +272,47 @@ class TestTools(unittest.TestCase):
         ):
             with self.assertRaisesRegex(ToolError, "таймаут"):
                 self.call("bash", {"command": "sleep 999"}, self.yes_context)
+
+    def test_plan_bash_runs_readonly_without_confirmation(self):
+        context = ToolContext(
+            workspace=self.root, mode="plan", confirm=lambda _: False
+        )
+        result = run_tool(
+            default_tools("plan"),
+            context,
+            "bash",
+            {"command": "uname -s"},
+        )
+        self.assertIn("код: 0", result)
+        self.assertIn("Linux", result)
+
+    def test_plan_bash_rejects_forbidden_command(self):
+        with self.assertRaisesRegex(ToolError, "запрещена"):
+            self.call("bash", {"command": "rm -rf ."}, self.plan_context)
+
+    def test_plan_bash_rejects_path_outside_project(self):
+        with self.assertRaisesRegex(ToolError, "вне проекта"):
+            self.call("bash", {"command": "cat /etc/shadow"}, self.plan_context)
+
+    def test_plan_bash_rejects_shell_operators(self):
+        with self.assertRaisesRegex(ToolError, "shell-операторы"):
+            self.call("bash", {"command": "ls; id"}, self.plan_context)
+
+    def test_plan_bash_timeout(self):
+        with patch(
+            "mico.commands.subprocess.run",
+            side_effect=subprocess.TimeoutExpired("cmd", 60),
+        ):
+            with self.assertRaisesRegex(ToolError, "таймаут"):
+                self.call("bash", {"command": "uname -a"}, self.plan_context)
+
+    def test_plan_bash_truncates_output(self):
+        completed = subprocess.CompletedProcess(
+            args=["uname", "-a"], returncode=0, stdout="x" * 7000, stderr=""
+        )
+        with patch("mico.commands.subprocess.run", return_value=completed):
+            result = self.call("bash", {"command": "uname -a"}, self.plan_context)
+        self.assertIn("обрезано", result)
 
 
 class TestWebTools(unittest.TestCase):

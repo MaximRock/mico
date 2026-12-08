@@ -2,11 +2,12 @@
 
 ## Сейчас
 
-- Этап: «интернет-поиск» закрыт (коммит `4b1ddb3`); проект переведён на Ornith-1.5-35B
+- Этап: расширение 0.3 — этап 9 закрыт; MCP stdio/HTTP и свои `mico-system`, `mico-project`, `mico-notes`
 - Модель: Ornith-1.5-35B Q4_K_M (профиль `ornith-35b` по умолчанию)
 - Сервер: запущен, `http://127.0.0.1:8080`, `/health` — ok, `n_ctx=16384`
-- Последняя проверка: 320 тестов; этапы 1–6 имён сессий (`Session.name`, `rename_session()`, `clear_session_name()`, строгий выбор, списки, предпросмотр, `/rename` и выбор по имени); README и `docs/sessions.md` обновлены; `nix build --offline` (mico 0.2.0) — OK; ручной сценарий на временной копии сессий — OK
-- Следующее действие: коммит по команде
+- Последняя проверка: 519 тестов; этап 9 расширения 0.3 (`mico-project` и `mico-notes`); `nix build --offline` (mico 0.2.0) — OK
+- Следующее действие: обкатка этапов 1–9; этап 10 (`mico-nixos`) отложен и делается только если `rime` не заработает; живой SSH — после добавления хоста в конфиг
+- План расширения: `docs/roadmap.md` (локально, `docs/` вне git)
 - Итог P5: 38 тестов, smoke 6/6, сравнение 5/5, `nix build` и `nix run` работают
 - Доработки: сжатие результатов, UTF-8, IUTF8, короткая история, полный файл; 71 тест
 - Тема: 127 тестов, `nix build`, PTY-проверки ввода и обновлённый `docs/themes.md`
@@ -544,6 +545,112 @@ Bing отдаёт пустую или отравленную выдачу, DDG �
 - [x] Полный набор тестов, `nix build --offline`, ручной сценарий на копии сессий
 - [x] Предложение коммита
 
+## Расширение 0.3 — план docs/roadmap.md
+
+### Этап 1 — конфиг и флаги
+
+- [x] `AgentSettings`, `SSHHost`, `SSHSettings`, `MCPServer` в `config.py`
+- [x] Поля `agents`, `ssh`, `mcp`; валидация и неизвестные поля
+- [x] `select_agents`, `select_ssh`, `select_mcp`; приоритет CLI → env → конфиг
+- [x] Флаги `--agents/--no-agents`, `--ssh/--no-ssh`, `--mcp/--no-mcp`, `--yes-remote`
+- [x] Тесты конфига и флагов; полный набор — 348 тестов
+- [x] `nix build --offline` — OK
+
+### Этап 2 — группы инструментов и бюджет
+
+- [x] `Tool.group`, `plan_allowed`, `mutates`; `ToolContext.confirm_remote`
+- [x] `default_tools(..., extra_tools=...)`; фильтр plan по `plan_allowed`
+- [x] `/tools` — активные инструменты по группам
+- [x] `schema_tokens`, `check_schema_budget`; проверка при старте и при `/mode`
+- [x] `/tokens` показывает оценку схем инструментов
+- [x] README: команды `/tools` и `/tokens`
+- [x] Тесты групп, `/tools`, `/tokens` и бюджета; 357 тестов
+- [x] `nix build --offline` — OK
+
+### Этап 3 — plan и белый список команд
+
+- [x] `src/mico/commands.py`: `shlex`, запрет shell-операторов, `shell=False`, проверка путей
+- [x] Белый список: система, файлы, git, systemd, journalctl; опасное отклоняется
+- [x] `bash` в plan работает через белый список, в build не изменился
+- [x] Промпт plan: read-only команды, для записи — `/mode build`
+- [x] `tests/test_commands.py`; обновлены `test_tools.py` и `test_cli.py`
+- [x] README: read-only команды в plan
+- [x] 380 тестов, `nix build --offline` — OK
+
+### Этап 4 — mico-agents.md
+
+- [x] `src/mico/agents.py`: глобальные и проектные правила, UTF-8 с заменой, лимит 4 КБ
+- [x] Текст правил в `system_prompt`; перечитывание перед каждым ходом
+- [x] `--no-agents`, `agents.enabled`, `agents.max_bytes`
+- [x] `tests/test_agents.py`: отсутствие файла, глобальные/проектные, лимит, отключение, обновление
+- [x] README: раздел «Правила проекта»
+- [x] 391 тест, `nix build --offline` — OK
+
+### Этап 5 — SSH
+
+- [x] `src/mico/ssh.py`: argv, `BatchMode=yes`, `StrictHostKeyChecking=yes`, таймауты, roots, удалённое цитирование
+- [x] `info`, `read`, `run`, `write`; схема действий зависит от режима
+- [x] `plan`: `write` запрещён, `run` — только белый список; `build`: `run` и `write` с подтверждением
+- [x] `--ssh/--no-ssh`, `--yes-remote`; в REPL флаг тоже включает авто-подтверждение
+- [x] `tests/test_ssh.py`: argv, таймауты, roots, plan/build, diff, отказ, схема и промпт; 45 тестов
+- [x] README: флаги, конфиг, раздел «SSH»; `docs/ssh.md`
+- [x] 436 тестов, `nix build --offline` — OK
+- [ ] Живой сервер: после добавления хоста проверить `ssh info`, `read`, `write`
+
+### Этап 6 — MCP stdio
+
+- [x] `src/mico/mcp.py`: stdio JSON-RPC, `initialize`, `notifications/initialized`, `tools/list`, `tools/call`, stderr, таймауты, закрытие
+- [x] Глобальные серверы из конфига; `<проект>/.mico/mcp.json` выбирает серверы и инструменты
+- [x] Запрет `command`/`url`/`headers` в проектном конфиге
+- [x] Лимит 6 инструментов, обрезка описаний, бюджет 25% и `--force-mcp`
+- [x] `read_only` — в `plan`; остальные — только `build` + `confirm_remote`; ошибки сервера не роняют mico
+- [x] `tests/test_mcp.py`: фейковый stdio-сервер, allowlist, проект, лимит, таймаут, ошибки, main, закрытие; 29 тестов
+- [x] README и `docs/mcp.md`
+- [x] Живой `graft mcp`: 6 инструментов, `mcp_graft_find_code`, проектный выбор, процесс закрыт
+- [x] 465 тестов, `nix build --offline` — OK
+
+### Этап 7 — HTTP-MCP
+
+- [x] `MCPClient`: POST JSON-RPC, `Accept: application/json, text/event-stream`, `MCP-Protocol-Version`, `Mcp-Session-Id`
+- [x] Разбор JSON и SSE; `DELETE` сессии при закрытии; редиректы запрещены
+- [x] HTTPS по умолчанию; HTTP только для localhost или `allow_insecure`
+- [x] Заголовки с `${ENV_VAR}`; значения заголовков вырезаются из ошибок
+- [x] Проектный конфиг запрещает `command`/`url`/`headers`/`allow_insecure`
+- [x] `tests/test_mcp_http.py`: фейковый HTTP-сервер, JSON, SSE, auth, таймаут, редирект, менеджер; 18 тестов
+- [x] README и `docs/mcp.md`: HTTP-конфиг, безопасность, OAuth не поддерживается
+- [x] 483 теста, `nix build --offline` — OK
+
+### Этап 8 — MCP mico-system
+
+- [x] `mcp/common.py`: stdio JSON-RPC, `initialize`, `notifications/initialized`, `tools/list`, `tools/call`, `ping`, ошибки, UTF-8
+- [x] `mcp/mico_system.py`: `system_info`, `service_status`, `failed_services`, `list_generations`
+- [x] Только чтение; `systemctl` списком аргументов, без shell и `sudo`; без сети
+- [x] NixOS-версия и поколения из `/run/current-system` и `/nix/var/nix/profiles`
+- [x] Пакет `mcp/`, команда `mico-mcp-system`, devShell-обёртка
+- [x] `tests/test_mcp_servers.py`: 15 тестов процесса, фейковый `systemctl`, поколения, ошибки, неизвестный метод
+- [x] mico подключает сервер: 4 инструмента, `mcp_system_info` работает в `plan`
+- [x] README и `docs/mcp.md`
+- [x] 498 тестов, `nix build --offline` — OK
+
+### Этап 9 — MCP mico-project и mico-notes
+
+- [x] `mcp/mico_project.py`: `project_map`, `find_todos`, `git_summary`, `recent_files`
+- [x] Только чтение; sandbox внутри workspace; симлинки за пределы отклоняются; без сети, `git` без `fetch`
+- [x] `mcp/mico_notes.py`: `note_add`, `note_search`, `note_list`; хранение в `<workspace>/.mico/notes.jsonl`
+- [x] Лексический поиск без эмбеддингов: все слова запроса, сортировка по вхождениям
+- [x] `note_add` — единственная запись; `.mico` и `notes.jsonl` проверяются на симлинк-выход
+- [x] `mcp/common.py`: общий `workspace_root()`; команды `mico-mcp-project`, `mico-mcp-notes`, devShell-обёртки
+- [x] `tests/test_mcp_servers.py`: 21 новый тест (всего 36) — карта, TODO, git, recent, заметки, лимиты, симлинк-атака
+- [x] mico подключает оба сервера: `mico-project` в `plan`, `mico-notes` только в `build` с `confirm_remote`
+- [x] README и `docs/mcp.md`
+- [x] 519 тестов, `nix build --offline` — OK
+
+### Этап 10 — MCP mico-nixos (отложен)
+
+- [ ] Не начинать, пока `rime` работает и покрывает NixOS-задачи
+- [ ] Вернуться к этапу, только если `rime` не заработает или не покроет нужное
+- [ ] Причина: `rime` уже даёт MCP-инструменты для Nix/NixOS; свой сервер нужен как запасной вариант
+
 ## Журнал
 
 | Дата | Этап | Что сделано | Что дальше |
@@ -600,3 +707,12 @@ Bing отдаёт пустую или отравленную выдачу, DDG �
 | 02-12 | — | этап 4: предпросмотр последних 3 текстовых сообщений после `/resume` (tool и пустые пропуск, до 200 символов), текущая сессия не перезагружается; 311 тестов | по команде — этап 5: `/rename` и выбор по имени |
 | 02-12 | — | этап 5: `/rename` (текущая, по номеру/ID/имени, сброс `-`), уникальность имён без учёта регистра, запрет цифровых имён и префиксов ID; `/resume`/`/delete` по имени, имя в `/help` и подсказке выхода; 320 тестов | по команде — этап 6: документация и проверка |
 | 02-12 | — | этап 6: README и `docs/sessions.md` (имена, выбор, предпросмотр, `/rename`), `PLAN.md`; 320 тестов, `nix build --offline`, ручной сценарий на временной копии сессий | по команде — коммит |
+| 03-12 | 0.3 | этап 1 расширения: конфиг `agents`/`ssh`/`mcp`, валидация, флаги `--agents`, `--ssh`, `--mcp`, `--yes-remote`; 348 тестов, `nix build --offline` — OK | этап 2: группы инструментов и бюджет |
+| 03-12 | 0.3 | этап 2 расширения: `Tool.group`/`plan_allowed`/`mutates`, `confirm_remote`, `default_tools` с extras, `/tools`, `schema_tokens`/`check_schema_budget`, `/tokens` со схемами, README; 357 тестов, `nix build --offline` — OK | этап 3: plan и белый список команд |
+| 03-12 | 0.3 | этап 3 расширения: `commands.py` с `shlex`, белым списком и `shell=False`, `bash` в plan, обновлённый промпт, `test_commands.py`; 380 тестов, `nix build --offline` — OK | этап 4: `mico-agents.md` |
+| 04-12 | 0.3 | этап 4 расширения: `agents.py`, глобальные и проектные `mico-agents.md`, лимит 4 КБ, UTF-8 с заменой, перечитывание перед каждым ходом, `--no-agents`; 391 тест, `nix build --offline` — OK | этап 5: SSH |
+| 05-12 | 0.3 | этап 5 расширения: `ssh.py`, инструмент `ssh` (info/read/run/write), roots, таймауты, plan/build, `--yes-remote` в REPL, фейковые тесты; 436 тестов, `nix build --offline` — OK; живой SSH не проверен | этап 6: MCP |
+| 07-12 | 0.3 | этап 6 расширения: `mcp.py`, stdio JSON-RPC, проектный `.mico/mcp.json`, лимит 6, бюджет и `--force-mcp`, `read_only`/подтверждения, `/tools`; 465 тестов, `nix build --offline` — OK; живой `graft mcp` — 6 инструментов и вызов работают | этап 7: HTTP-MCP |
+| 08-12 | 0.3 | этап 7 расширения: HTTP-MCP в `mcp.py`, JSON/SSE, `Mcp-Session-Id`, `MCP-Protocol-Version`, `DELETE`, HTTPS/`allow_insecure`, `${ENV}` в заголовках, запрет редиректов; 483 теста, `nix build --offline` — OK | этап 8: MCP mico-system |
+| 08-12 | 0.3 | этап 8 расширения: `mcp/common.py` и `mcp/mico_system.py`, `system_info`/`service_status`/`failed_services`/`list_generations`, только чтение, команда `mico-mcp-system`, 15 тестов процесса, живое подключение через mico; 498 тестов, `nix build --offline` — OK | этап 9: mico-project и mico-notes |
+| 08-12 | 0.3 | этап 9 расширения: `mcp/mico_project.py` (`project_map`, `find_todos`, `git_summary`, `recent_files`) и `mcp/mico_notes.py` (`note_add`/`note_search`/`note_list`, `.mico/notes.jsonl`), sandbox и защита от симлинков, команды `mico-mcp-project`/`mico-mcp-notes`, 21 новый тест, живое подключение; 519 тестов, `nix build --offline` — OK | этап 10: опциональный mico-nixos |

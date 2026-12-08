@@ -12,8 +12,11 @@ from mico.config import (
     ConfigError,
     default_profiles,
     load_config,
+    select_agents,
+    select_mcp,
     select_mode,
     select_profile,
+    select_ssh,
     select_theme,
     select_web,
 )
@@ -207,6 +210,216 @@ class TestConfig(unittest.TestCase):
         with patch.dict(os.environ, {"MICO_WEB": "maybe"}, clear=False):
             with self.assertRaisesRegex(ConfigError, "MICO_WEB"):
                 select_web(config)
+
+    def test_default_agents(self):
+        self.write({})
+        config = load_config(self.path)
+        self.assertTrue(config.agents.enabled)
+        self.assertEqual(config.agents.max_bytes, 4096)
+
+    def test_config_agents_false(self):
+        self.write({"agents": False})
+        self.assertFalse(load_config(self.path).agents.enabled)
+
+    def test_config_agents_object(self):
+        self.write({"agents": {"enabled": False, "max_bytes": 2048}})
+        agents = load_config(self.path).agents
+        self.assertFalse(agents.enabled)
+        self.assertEqual(agents.max_bytes, 2048)
+
+    def test_config_agents_invalid(self):
+        self.write({"agents": {"max_bytes": 0}})
+        with self.assertRaisesRegex(ConfigError, "max_bytes"):
+            load_config(self.path)
+
+    def test_agents_precedence(self):
+        self.write({"agents": False})
+        config = load_config(self.path)
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(select_agents(config))
+        with patch.dict(os.environ, {"MICO_AGENTS": "1"}, clear=False):
+            self.assertTrue(select_agents(config))
+            self.assertTrue(select_agents(config, True))
+            self.assertFalse(select_agents(config, False))
+        with patch.dict(os.environ, {"MICO_AGENTS": "0"}, clear=False):
+            self.assertFalse(select_agents(config, None))
+
+    def test_agents_env_invalid(self):
+        self.write({})
+        config = load_config(self.path)
+        with patch.dict(os.environ, {"MICO_AGENTS": "maybe"}, clear=False):
+            with self.assertRaisesRegex(ConfigError, "MICO_AGENTS"):
+                select_agents(config)
+
+    def test_default_ssh(self):
+        self.write({})
+        ssh = load_config(self.path).ssh
+        self.assertFalse(ssh.enabled)
+        self.assertEqual(ssh.hosts, {})
+        self.assertEqual(ssh.connect_timeout, 10.0)
+        self.assertEqual(ssh.command_timeout, 60.0)
+
+    def test_config_ssh(self):
+        self.write(
+            {
+                "ssh": {
+                    "enabled": True,
+                    "hosts": {
+                        "server1": {
+                            "target": "root@10.0.0.1",
+                            "port": 2222,
+                            "identity": "~/.ssh/id_ed25519",
+                            "roots": ["/etc/nixos", "/home/max"],
+                        }
+                    },
+                    "connect_timeout": 5,
+                    "command_timeout": 120,
+                }
+            }
+        )
+        ssh = load_config(self.path).ssh
+        self.assertTrue(ssh.enabled)
+        self.assertEqual(ssh.connect_timeout, 5.0)
+        self.assertEqual(ssh.command_timeout, 120.0)
+        host = ssh.hosts["server1"]
+        self.assertEqual(host.target, "root@10.0.0.1")
+        self.assertEqual(host.port, 2222)
+        self.assertEqual(host.identity, "~/.ssh/id_ed25519")
+        self.assertEqual(host.roots, ("/etc/nixos", "/home/max"))
+
+    def test_ssh_invalid_root(self):
+        self.write(
+            {"ssh": {"hosts": {"server1": {"target": "host", "roots": ["rel"]}}}}
+        )
+        with self.assertRaisesRegex(ConfigError, "абсолютным"):
+            load_config(self.path)
+
+    def test_ssh_invalid_port(self):
+        self.write(
+            {"ssh": {"hosts": {"server1": {"target": "host", "port": 0}}}}
+        )
+        with self.assertRaisesRegex(ConfigError, "port"):
+            load_config(self.path)
+
+    def test_ssh_invalid_target(self):
+        self.write(
+            {"ssh": {"hosts": {"server1": {"target": "-oProxyCommand=bad"}}}}
+        )
+        with self.assertRaisesRegex(ConfigError, "target"):
+            load_config(self.path)
+
+    def test_ssh_unknown_field(self):
+        self.write({"ssh": {"hosts": {"server1": {"target": "host", "user": "root"}}}})
+        with self.assertRaisesRegex(ConfigError, "неизвестные поля"):
+            load_config(self.path)
+
+    def test_ssh_precedence(self):
+        self.write({"ssh": {"enabled": True, "hosts": {}}})
+        config = load_config(self.path)
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertTrue(select_ssh(config).enabled)
+        with patch.dict(os.environ, {"MICO_SSH": "0"}, clear=False):
+            self.assertFalse(select_ssh(config).enabled)
+            self.assertFalse(select_ssh(config, None).enabled)
+            self.assertTrue(select_ssh(config, True).enabled)
+        with patch.dict(os.environ, {"MICO_SSH": "maybe"}, clear=False):
+            with self.assertRaisesRegex(ConfigError, "MICO_SSH"):
+                select_ssh(config)
+
+    def test_default_mcp(self):
+        self.write({})
+        config = load_config(self.path)
+        self.assertEqual(config.mcp, {})
+        self.assertEqual(select_mcp(config), {})
+
+    def test_config_mcp_stdio(self):
+        self.write(
+            {
+                "mcp": {
+                    "graft": {
+                        "type": "stdio",
+                        "command": ["graft", "mcp"],
+                        "enabled": True,
+                        "read_only": True,
+                        "tools": ["graft_find_code", "graft_file_api"],
+                        "timeout": 30,
+                    }
+                }
+            }
+        )
+        server = load_config(self.path).mcp["graft"]
+        self.assertEqual(server.name, "graft")
+        self.assertEqual(server.type, "stdio")
+        self.assertEqual(server.command, ("graft", "mcp"))
+        self.assertTrue(server.enabled)
+        self.assertTrue(server.read_only)
+        self.assertEqual(server.tools, ("graft_find_code", "graft_file_api"))
+        self.assertEqual(server.timeout, 30.0)
+
+    def test_config_mcp_infers_stdio(self):
+        self.write({"mcp": {"local": {"command": ["echo"]}}})
+        self.assertEqual(load_config(self.path).mcp["local"].type, "stdio")
+
+    def test_config_mcp_http(self):
+        self.write(
+            {
+                "mcp": {
+                    "remote": {
+                        "type": "http",
+                        "url": "https://example.com/mcp",
+                        "headers": {"Authorization": "Bearer ${MICO_TOKEN}"},
+                        "read_only": True,
+                    }
+                }
+            }
+        )
+        server = load_config(self.path).mcp["remote"]
+        self.assertEqual(server.type, "http")
+        self.assertEqual(server.url, "https://example.com/mcp")
+        self.assertEqual(
+            server.headers, {"Authorization": "Bearer ${MICO_TOKEN}"}
+        )
+
+    def test_config_mcp_stdio_requires_command(self):
+        self.write({"mcp": {"local": {"type": "stdio"}}})
+        with self.assertRaisesRegex(ConfigError, "нужен command"):
+            load_config(self.path)
+
+    def test_config_mcp_http_requires_url(self):
+        self.write({"mcp": {"remote": {"type": "http"}}})
+        with self.assertRaisesRegex(ConfigError, "нужен url"):
+            load_config(self.path)
+
+    def test_config_mcp_unknown_field(self):
+        self.write({"mcp": {"local": {"command": ["echo"], "foo": 1}}})
+        with self.assertRaisesRegex(ConfigError, "неизвестные поля"):
+            load_config(self.path)
+
+    def test_config_mcp_bad_type(self):
+        self.write({"mcp": {"local": {"type": "socket", "command": ["echo"]}}})
+        with self.assertRaisesRegex(ConfigError, "type"):
+            load_config(self.path)
+
+    def test_mcp_precedence(self):
+        self.write({"mcp": {"graft": {"command": ["graft", "mcp"]}}})
+        config = load_config(self.path)
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(select_mcp(config), {})
+        with patch.dict(os.environ, {"MICO_MCP": "1"}, clear=False):
+            self.assertIn("graft", select_mcp(config))
+            self.assertEqual(select_mcp(config, False), {})
+            self.assertIn("graft", select_mcp(config, True))
+        with patch.dict(os.environ, {"MICO_MCP": "0"}, clear=False):
+            self.assertEqual(select_mcp(config), {})
+        with patch.dict(os.environ, {"MICO_MCP": "maybe"}, clear=False):
+            with self.assertRaisesRegex(ConfigError, "MICO_MCP"):
+                select_mcp(config)
+
+    def test_mcp_disabled_server_is_skipped(self):
+        self.write(
+            {"mcp": {"graft": {"command": ["graft", "mcp"], "enabled": False}}}
+        )
+        self.assertEqual(select_mcp(load_config(self.path), True), {})
 
 
 if __name__ == "__main__":

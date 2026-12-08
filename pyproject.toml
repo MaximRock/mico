@@ -11,6 +11,10 @@ dependencies = ["requests"]
 
 [project.scripts]
 mico = "mico.__main__:main"
+mico-mcp-system = "mcp.mico_system:main"
+mico-mcp-project = "mcp.mico_project:main"
+mico-mcp-notes = "mcp.mico_notes:main"
 
 [tool.setuptools.packages.find]
-where = ["src"]
+where = ["src", "."]
+include = ["mico*", "mcp*"]

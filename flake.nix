@@ -21,6 +21,20 @@
         export PYTHONPATH="$root/src''${PYTHONPATH:+:$PYTHONPATH}"
         exec ${python}/bin/python -m mico "$@"
       '';
+      mcp-dev = name: module: pkgs.writeShellScriptBin name ''
+        root="''${MICO_ROOT:-$PWD}"
+        while [ "$root" != "/" ] && [ ! -f "$root/pyproject.toml" ]; do
+          root="$(dirname "$root")"
+        done
+        if [ ! -f "$root/pyproject.toml" ]; then
+          root="${self}"
+        fi
+        export PYTHONPATH="$root:$root/src''${PYTHONPATH:+:$PYTHONPATH}"
+        exec ${python}/bin/python -m ${module} "$@"
+      '';
+      mico-mcp-system-dev = mcp-dev "mico-mcp-system" "mcp.mico_system";
+      mico-mcp-project-dev = mcp-dev "mico-mcp-project" "mcp.mico_project";
+      mico-mcp-notes-dev = mcp-dev "mico-mcp-notes" "mcp.mico_notes";
       mico = pkgs.python3Packages.buildPythonApplication {
         pname = "mico";
         version = "0.2.0";
@@ -28,7 +42,7 @@
         src = self;
         build-system = with pkgs.python3Packages; [ setuptools ];
         dependencies = with pkgs.python3Packages; [ requests ];
-        nativeCheckInputs = [ pkgs.ripgrep ] ++ (with pkgs.python3Packages; [ unittestCheckHook ]);
+        nativeCheckInputs = [ pkgs.git pkgs.ripgrep ] ++ (with pkgs.python3Packages; [ unittestCheckHook ]);
         unittestFlags = [
           "discover"
           "-s"
@@ -59,9 +73,13 @@
           python
           pkgs.ripgrep
           mico-dev
+          mico-mcp-system-dev
+          mico-mcp-project-dev
+          mico-mcp-notes-dev
         ];
 
         shellHook = ''
+          export MICO_ROOT="''${MICO_ROOT:-$PWD}"
           export PYTHONPATH="$PWD/src''${PYTHONPATH:+:$PYTHONPATH}"
         '';
       };

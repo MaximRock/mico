@@ -10,7 +10,18 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from .context import truncate_output
+from .commands import CommandError, run_readonly
+from .config import AgentSettings, SSHSettings
+from .context import estimate_tokens, truncate_output
+from .ssh import (
+    SSH_OUTPUT_LIMIT,
+    SSHError,
+    collect_info,
+    format_result,
+    read_remote,
+    run_remote,
+    write_remote,
+)
 from .web import PAGE_TEXT_LIMIT, SEARCH_LIMIT, WebError, fetch_page, format_results, search_web
 
 MAX_LINES = 400
@@ -20,6 +31,7 @@ MAX_MATCHES = 100
 MAX_DEPTH = 3
 BASH_TIMEOUT = 60
 BASH_OUTPUT_LIMIT = 6000
+SCHEMA_BUDGET = 4000
 DANGEROUS = ("rm -rf", "sudo ", "dd if=", "mkfs", "curl ", "wget ")
 SKIP_DIRS = {".git", "__pycache__", ".direnv", ".venv", "node_modules"}
 
@@ -34,6 +46,9 @@ class ToolContext:
     confirm: Callable[[str], bool] | None = None
     mode: str = "build"
     web: bool = True
+    confirm_remote: Callable[[str], bool] | None = None
+    agents: AgentSettings = AgentSettings()
+    ssh: SSHSettings = SSHSettings()
 
 
 @dataclass(frozen=True)
@@ -42,6 +57,9 @@ class Tool:
     description: str
     parameters: dict
     handler: Callable[[dict, ToolContext], str]
+    group: str = "core"
+    plan_allowed: bool = True
+    mutates: bool = False
 
 
 def _as_int(value: object, name: str, default: int | None = None) -> int | None:
@@ -307,6 +325,16 @@ def _bash(args: dict, context: ToolContext) -> str:
     command = args.get("command")
     if not isinstance(command, str) or not command.strip():
         raise ToolError("command должен быть непустой строкой")
+    if context.mode == "plan":
+        try:
+            result = run_readonly(command, context.workspace, BASH_TIMEOUT)
+        except CommandError as error:
+            raise ToolError(f"plan: {error}") from error
+        output = result.stdout + result.stderr
+        return (
+            f"код: {result.returncode}\n"
+            f"{truncate_output(output, BASH_OUTPUT_LIMIT) or '(пусто)'}"
+        )
     warning = ""
     if any(pattern in command for pattern in DANGEROUS):
         warning = "\nВНИМАНИЕ: похоже на опасную команду.\n"
@@ -362,10 +390,115 @@ def _fetch_url(args: dict, context: ToolContext) -> str:
         raise ToolError(str(error)) from error
 
 
-READ_ONLY_TOOLS = {"read_file", "list_files", "grep", "web_search", "fetch_url"}
+def _ssh(args: dict, context: ToolContext) -> str:
+    if not context.ssh.enabled:
+        raise ToolError("SSH отключён (--no-ssh).")
+    action = args.get("action")
+    if action not in {"info", "read", "run", "write"}:
+        raise ToolError("action должен быть info, read, run или write")
+    host = args.get("host")
+    if not isinstance(host, str) or not host.strip():
+        raise ToolError("host должен быть непустой строкой")
+    try:
+        if action == "info":
+            return format_result(collect_info(context.ssh, host))
+        if action == "read":
+            path = args.get("path")
+            if not isinstance(path, str) or not path.strip():
+                raise ToolError("для read нужен path")
+            content = read_remote(context.ssh, host, path)
+            return truncate_output(content, SSH_OUTPUT_LIMIT) or "(пусто)"
+        if action == "run":
+            command = args.get("command")
+            if not isinstance(command, str) or not command.strip():
+                raise ToolError("для run нужен command")
+            if context.mode != "plan":
+                prompt = f"Выполнить на {host}: {command}?"
+                if context.confirm_remote is None or not context.confirm_remote(
+                    prompt
+                ):
+                    raise ToolError("отказ пользователя: команда отменена")
+            result = run_remote(context.ssh, host, command, context.mode)
+            return format_result(result)
+        if context.mode != "build":
+            raise ToolError("ssh write доступен только в build.")
+        path = args.get("path")
+        if not isinstance(path, str) or not path.strip():
+            raise ToolError("для write нужен path")
+        content = args.get("content")
+        if not isinstance(content, str):
+            raise ToolError("для write нужен content")
+        return write_remote(
+            context.ssh,
+            host,
+            path,
+            content,
+            context.confirm_remote,
+        )
+    except SSHError as error:
+        raise ToolError(f"ssh: {error}") from error
 
 
-def default_tools(mode: str = "build", web: bool = True) -> dict[str, Tool]:
+def ssh_tool(mode: str) -> Tool:
+    actions = ["info", "read", "run"]
+    if mode != "plan":
+        actions.append("write")
+    return Tool(
+        name="ssh",
+        description=(
+            "Inspect or manage a host from ssh.hosts. Actions: info, read, "
+            "run, write (build only)."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": actions,
+                    "description": "Operation to perform on the host.",
+                },
+                "host": {
+                    "type": "string",
+                    "description": "Host name from ssh.hosts in the config.",
+                },
+                "path": {
+                    "type": "string",
+                    "description": "Absolute remote path inside roots (read/write).",
+                },
+                "command": {
+                    "type": "string",
+                    "description": "Command to run (run).",
+                },
+                "content": {
+                    "type": "string",
+                    "description": "Full new file content (write).",
+                },
+            },
+            "required": ["action", "host"],
+        },
+        handler=_ssh,
+        group="ssh",
+        plan_allowed=True,
+        mutates=True,
+    )
+
+
+def _ssh_enabled(value: SSHSettings | bool | None) -> bool:
+    if isinstance(value, SSHSettings):
+        return value.enabled
+    return bool(value)
+
+
+def default_tools(
+    mode: str = "build",
+    web: bool = True,
+    ssh: SSHSettings | bool | dict[str, Tool] | None = None,
+    mcp_tools: dict[str, Tool] | None = None,
+    extra_tools: dict[str, Tool] | None = None,
+) -> dict[str, Tool]:
+    if isinstance(ssh, dict) and extra_tools is None:
+        extra_tools = ssh
+        ssh = None
     tools = {
         "read_file": Tool(
             name="read_file",
@@ -380,6 +513,9 @@ def default_tools(mode: str = "build", web: bool = True) -> dict[str, Tool]:
                 "required": ["path"],
             },
             handler=_read_file,
+            group="core",
+            plan_allowed=True,
+            mutates=False,
         ),
         "list_files": Tool(
             name="list_files",
@@ -393,6 +529,9 @@ def default_tools(mode: str = "build", web: bool = True) -> dict[str, Tool]:
                 "required": [],
             },
             handler=_list_files,
+            group="core",
+            plan_allowed=True,
+            mutates=False,
         ),
         "grep": Tool(
             name="grep",
@@ -407,6 +546,9 @@ def default_tools(mode: str = "build", web: bool = True) -> dict[str, Tool]:
                 "required": ["pattern"],
             },
             handler=_grep,
+            group="core",
+            plan_allowed=True,
+            mutates=False,
         ),
         "write_file": Tool(
             name="write_file",
@@ -420,10 +562,13 @@ def default_tools(mode: str = "build", web: bool = True) -> dict[str, Tool]:
                 "required": ["path", "content"],
             },
             handler=_write_file,
+            group="core",
+            plan_allowed=False,
+            mutates=True,
         ),
         "bash": Tool(
             name="bash",
-            description="Run a shell command in the workspace after user confirmation.",
+            description="Run a shell command in the workspace. In plan only read-only commands are allowed; in build asks for confirmation.",
             parameters={
                 "type": "object",
                 "properties": {
@@ -432,6 +577,9 @@ def default_tools(mode: str = "build", web: bool = True) -> dict[str, Tool]:
                 "required": ["command"],
             },
             handler=_bash,
+            group="core",
+            plan_allowed=True,
+            mutates=True,
         ),
     }
     if web:
@@ -455,6 +603,9 @@ def default_tools(mode: str = "build", web: bool = True) -> dict[str, Tool]:
                         "required": ["query"],
                     },
                     handler=_web_search,
+                    group="web",
+                    plan_allowed=True,
+                    mutates=False,
                 ),
                 "fetch_url": Tool(
                     name="fetch_url",
@@ -474,11 +625,22 @@ def default_tools(mode: str = "build", web: bool = True) -> dict[str, Tool]:
                         "required": ["url"],
                     },
                     handler=_fetch_url,
+                    group="web",
+                    plan_allowed=True,
+                    mutates=False,
                 ),
             }
         )
+    if _ssh_enabled(ssh):
+        tools["ssh"] = ssh_tool(mode)
+    for group in (mcp_tools, extra_tools):
+        if group:
+            for name, tool in group.items():
+                if name in tools:
+                    raise ValueError(f"Инструмент уже существует: {name}")
+                tools[name] = tool
     if mode == "plan":
-        return {name: tool for name, tool in tools.items() if name in READ_ONLY_TOOLS}
+        return {name: tool for name, tool in tools.items() if tool.plan_allowed}
     return tools
 
 
@@ -495,6 +657,22 @@ def tool_schemas(tools: dict[str, Tool] | None = None) -> list[dict]:
         }
         for tool in registry.values()
     ]
+
+
+def schema_tokens(tools: dict[str, Tool] | None = None) -> int:
+    return estimate_tokens(tool_schemas(tools))
+
+
+def check_schema_budget(
+    tools: dict[str, Tool] | None = None,
+    limit: int = SCHEMA_BUDGET,
+) -> int:
+    used = schema_tokens(tools)
+    if used > limit:
+        raise ToolError(
+            f"Схемы инструментов не помещаются в бюджет: ~{used} > {limit} токенов"
+        )
+    return used
 
 
 def run_tool(
@@ -516,12 +694,20 @@ def run_tool(
     return tool.handler(arguments, context)
 
 
-def system_prompt(workspace: Path, mode: str = "build", web: bool = True) -> str:
+def system_prompt(
+    workspace: Path,
+    mode: str = "build",
+    web: bool = True,
+    agents: str = "",
+    ssh: bool = False,
+) -> str:
     if mode == "plan":
         mode_rule = (
             "Ты в режиме plan: объясняй, показывай и составляй план решения. "
-            "Не создавай и не изменяй файлы и не запускай команды: для этого "
-            "нужно переключиться в режим build командой /mode build. "
+            "Можно читать файлы и запускать только read-only команды через bash "
+            "(uname, ls, cat внутри проекта, git status). "
+            "Не создавай и не изменяй файлы и не запускай опасные команды: "
+            "для этого нужно переключиться в режим build командой /mode build. "
             "Сначала разбор и план, полное готовое решение — только по явной просьбе. "
             "Учебные и теоретические вопросы решай сразу, без чтения файлов проекта. "
         )
@@ -538,10 +724,26 @@ def system_prompt(workspace: Path, mode: str = "build", web: bool = True) -> str
             "или данных из сети сначала вызови web_search, а страницы читай через "
             "fetch_url; в ответе указывай ссылки на источники. "
         )
+    agents_rule = ""
+    if agents.strip():
+        agents_rule = "Правила проекта и пользователя:\n" + agents.strip() + "\n"
+    ssh_rule = ""
+    if ssh and mode == "plan":
+        ssh_rule = (
+            "SSH доступен через инструмент ssh: info, read и run только "
+            "read-only команды внутри roots хоста. Запись в plan запрещена. "
+        )
+    elif ssh:
+        ssh_rule = (
+            "SSH доступен через инструмент ssh: info, read, run и write. "
+            "Запись на удалённый хост требует подтверждения. "
+        )
     return (
         "Ты — mico, терминальный ассистент для локальной модели. "
         + mode_rule
         + web_rule
+        + agents_rule
+        + ssh_rule
         + "Если пользователь просит показать файл или соглашается посмотреть его, "
         "вызови read_file и выведи содержимое целиком в блоке кода, без пересказа. "
         "«Да» после твоего вопроса про файл означает «покажи файл целиком». "

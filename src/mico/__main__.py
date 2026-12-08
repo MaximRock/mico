@@ -14,19 +14,24 @@ from typing import Callable
 
 from . import __version__
 from .agent import AgentError, AgentResult, run_agent
+from .agents import load_agents
 from .config import (
     MODES,
     Config,
     ConfigError,
     Profile,
     load_config,
+    select_agents,
+    select_mcp,
     select_mode,
     select_profile,
+    select_ssh,
     select_theme,
     select_web,
 )
-from .context import estimate_messages
+from .context import estimate_messages, estimate_tokens
 from .llm import LLMError, resolve_model
+from .mcp import MCPManager
 from .memory import memory_note, recent_paths, retrieval_note
 from .session import (
     Session,
@@ -41,7 +46,18 @@ from .session import (
     rename_session,
     validate_name,
 )
-from .tools import Tool, ToolContext, default_tools, run_tool, system_prompt, tool_schemas
+from .tools import (
+    SCHEMA_BUDGET,
+    Tool,
+    ToolContext,
+    ToolError,
+    check_schema_budget,
+    default_tools,
+    run_tool,
+    schema_tokens,
+    system_prompt,
+    tool_schemas,
+)
 from .ui import COLOR_MODES, UI, make_ui
 
 
@@ -92,6 +108,29 @@ def _build_parser() -> argparse.ArgumentParser:
         help="включить интернет-поиск (--web / --no-web)",
     )
     parser.add_argument(
+        "--agents",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="читать mico-agents.md (--agents / --no-agents)",
+    )
+    parser.add_argument(
+        "--ssh",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="включить SSH-инструмент (--ssh / --no-ssh)",
+    )
+    parser.add_argument(
+        "--mcp",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="включить MCP-инструменты (--mcp / --no-mcp)",
+    )
+    parser.add_argument(
+        "--force-mcp",
+        action="store_true",
+        help="оставить MCP, даже если схемы занимают больше 25%% бюджета",
+    )
+    parser.add_argument(
         "--color",
         choices=COLOR_MODES,
         default="auto",
@@ -105,6 +144,11 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "-y", "--yes", action="store_true", help="подтверждать запись и bash без запроса"
+    )
+    parser.add_argument(
+        "--yes-remote",
+        action="store_true",
+        help="подтверждать SSH и MCP без запроса",
     )
     parser.add_argument(
         "--verbose", action="store_true", help="показывать настройки и токены"
@@ -330,11 +374,30 @@ def _read_line_for_ui(
     return _read_line(ui.prompt(mode)), None
 
 
+def _agent_text(context: ToolContext) -> str:
+    if not context.agents.enabled:
+        return ""
+    rules = load_agents(context.workspace, context.agents.max_bytes)
+    parts = [rules.text] if rules.text else []
+    parts.extend(rules.warnings)
+    return "\n\n".join(parts)
+
+
+def _system_text(context: ToolContext) -> str:
+    return system_prompt(
+        context.workspace,
+        context.mode,
+        context.web,
+        agents=_agent_text(context),
+        ssh=context.ssh.enabled,
+    )
+
+
 def _new_messages(context: ToolContext) -> list[dict]:
     return [
         {
             "role": "system",
-            "content": system_prompt(context.workspace, context.mode, context.web),
+            "content": _system_text(context),
         }
     ]
 
@@ -354,7 +417,7 @@ def _refresh_system(messages: list[dict], context: ToolContext) -> None:
         found = retrieval_note(messages, query)
         if found:
             notes.append(found)
-    content = system_prompt(context.workspace, context.mode, context.web)
+    content = _system_text(context)
     if notes:
         content += "\n\n" + "\n".join(notes)
     prompt = {"role": "system", "content": content}
@@ -430,16 +493,43 @@ def _persist(session: Session | None, messages: list[dict], start: int) -> None:
             print(f"Внимание: {error}", file=sys.stderr)
 
 
-def _tokens(messages: list[dict], usage: dict, profile: Profile) -> None:
+def _tokens(
+    messages: list[dict],
+    usage: dict,
+    profile: Profile,
+    schemas: list[dict],
+) -> None:
+    history = estimate_messages(messages)
+    schema_used = estimate_tokens(schemas)
+    total = estimate_messages(messages, schemas)
     print(
-        f"оценка истории: ~{estimate_messages(messages)} токенов, "
+        f"оценка истории: ~{history} токенов, "
         f"бюджет: {profile.input_budget}"
+    )
+    print(
+        f"схемы инструментов: ~{schema_used} токенов "
+        f"({len(schemas)} шт.), всего: ~{total}"
     )
     if usage:
         print(
             f"последний ответ: вход {usage.get('prompt_tokens', 0)}, "
             f"выход {usage.get('completion_tokens', 0)}"
         )
+
+
+def _print_tools(registry: dict[str, Tool]) -> None:
+    if not registry:
+        print("Инструменты не включены.")
+        return
+    groups: dict[str, list[str]] = {}
+    for name, tool in registry.items():
+        groups.setdefault(tool.group, []).append(name)
+    print(
+        f"Инструменты ({len(registry)}), "
+        f"схемы: ~{schema_tokens(registry)} токенов"
+    )
+    for group in sorted(groups):
+        print(f"  {group}: {', '.join(sorted(groups[group]))}")
 
 
 def _workspace_sessions(config: Config, workspace: Path) -> list[Session]:
@@ -616,7 +706,7 @@ def _resume(
     messages[:] = loaded.messages
     prompt = {
         "role": "system",
-        "content": system_prompt(workspace, context.mode, context.web),
+        "content": _system_text(context),
     }
     if messages and messages[0].get("role") == "system":
         messages[0] = prompt
@@ -752,7 +842,8 @@ def _print_help() -> None:
         "  /delete [номер|ID|имя] — удалить сессию этой папки (с подтверждением)\n"
         "  /rename <имя>    — имя текущей сессии; /rename <номер|ID> <имя>; '-' сбросить\n"
         "  /mode [plan|build] — показать или переключить режим\n"
-        "  /tokens          — оценка истории и расход последнего ответа\n"
+        "  /tools           — активные инструменты по группам\n"
+        "  /tokens          — оценка истории, схем и расход последнего ответа\n"
         "  /help            — эта справка"
     )
 
@@ -796,7 +887,9 @@ def _run_repl(
     context: ToolContext,
     registry: dict[str, Tool],
     ui: UI,
+    mcp_tools: dict[str, Tool] | None = None,
 ) -> int:
+    mcp_tools = mcp_tools or {}
     terminal = _enable_utf8_input()
     if terminal is not None:
         atexit.register(_restore_terminal, terminal)
@@ -827,6 +920,9 @@ def _run_repl(
             return 0
         if text == "/help":
             _print_help()
+            continue
+        if text == "/tools":
+            _print_tools(registry)
             continue
         if text == "/new":
             messages[:] = _new_messages(context)
@@ -867,14 +963,25 @@ def _run_repl(
                     f"Доступны: {', '.join(MODES)}"
                 )
                 continue
+            new_registry = default_tools(
+                argument,
+                context.web,
+                ssh=context.ssh,
+                mcp_tools=mcp_tools,
+            )
+            try:
+                check_schema_budget(new_registry)
+            except ToolError as error:
+                ui.error(f"Ошибка: {error}")
+                continue
             context = replace(context, mode=argument)
-            registry = default_tools(argument, context.web)
+            registry = new_registry
             schemas = tool_schemas(registry)
             _refresh_system(messages, context)
             print(f"Режим: {argument}")
             continue
         if text == "/tokens":
-            _tokens(messages, last_usage, profile)
+            _tokens(messages, last_usage, profile, schemas)
             continue
 
         session = _ensure_session(session, config, workspace, profile, verbose, ui)
@@ -924,6 +1031,9 @@ def main(argv: list[str] | None = None) -> int:
         theme_name = select_theme(config, args.theme)
         mode = select_mode(config, args.mode)
         web = select_web(config, args.web)
+        agents = select_agents(config, args.agents)
+        ssh_settings = select_ssh(config, args.ssh)
+        mcp_servers = select_mcp(config, args.mcp)
         profile = select_profile(
             config,
             name=args.profile,
@@ -952,40 +1062,118 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(f"папка:   {workspace}", file=sys.stderr)
         print(f"сеть:    {'вкл' if web else 'выкл (--no-web)'}", file=sys.stderr)
+        print(f"агенты:  {'вкл' if agents else 'выкл'}", file=sys.stderr)
+        print(
+            f"ssh:     {'вкл' if ssh_settings.enabled else 'выкл'}",
+            file=sys.stderr,
+        )
+        if mcp_servers:
+            print(f"mcp:     {', '.join(sorted(mcp_servers))}", file=sys.stderr)
+        else:
+            print("mcp:     выкл", file=sys.stderr)
         print(f"конфиг:  {config.source or 'встроенный'}", file=sys.stderr)
-    registry = default_tools(mode, web)
+    mcp_manager: MCPManager | None = None
+    mcp_tools: dict[str, Tool] = {}
+    if mcp_servers:
+        mcp_manager = MCPManager(
+            mcp_servers,
+            workspace,
+            input_budget=profile.input_budget,
+            force=args.force_mcp,
+        )
+        mcp_tools = mcp_manager.start()
+        for warning in mcp_manager.warnings:
+            print(warning, file=sys.stderr)
+    registry = default_tools(
+        mode, web, ssh=ssh_settings, mcp_tools=mcp_tools
+    )
+    try:
+        schema_used = check_schema_budget(registry)
+    except ToolError as error:
+        if mcp_tools and not args.force_mcp:
+            print(
+                f"Внимание: {error}; MCP отключён.",
+                file=sys.stderr,
+            )
+            if mcp_manager is not None:
+                mcp_manager.close()
+            mcp_tools = {}
+            registry = default_tools(mode, web, ssh=ssh_settings)
+            try:
+                schema_used = check_schema_budget(registry)
+            except ToolError as fallback:
+                ui.error(f"Ошибка: {fallback}")
+                return 2
+        else:
+            if mcp_manager is not None:
+                mcp_manager.close()
+            ui.error(f"Ошибка: {error}")
+            return 2
     schemas = tool_schemas(registry)
+    if args.verbose:
+        print(
+            f"схемы:   ~{schema_used} токенов (лимит {SCHEMA_BUDGET})",
+            file=sys.stderr,
+        )
+    if agents:
+        for warning in load_agents(workspace, config.agents.max_bytes).warnings:
+            print(warning, file=sys.stderr)
     if args.prompt is not None:
         ui.app_header(header_model)
         confirm = _confirm_fixed(args.yes, ui)
+        confirm_remote = _confirm_fixed(args.yes_remote, ui)
     else:
 
         def confirm(prompt: str) -> bool:
             return _confirm_interactive(prompt, ui)
 
-    tool_context = ToolContext(workspace=workspace, confirm=confirm, mode=mode, web=web)
+        if args.yes_remote:
+            confirm_remote = _confirm_fixed(True, ui)
+        else:
+
+            def confirm_remote(prompt: str) -> bool:
+                return _confirm_interactive(prompt, ui)
+
+    tool_context = ToolContext(
+        workspace=workspace,
+        confirm=confirm,
+        mode=mode,
+        web=web,
+        confirm_remote=confirm_remote,
+        agents=replace(config.agents, enabled=agents),
+        ssh=ssh_settings,
+    )
     if args.prompt is not None:
-        return _run_once(
+        try:
+            return _run_once(
+                profile,
+                args.prompt,
+                args.verbose,
+                workspace,
+                schemas,
+                tool_context,
+                registry,
+                ui,
+            )
+        finally:
+            if mcp_manager is not None:
+                mcp_manager.close()
+    ui.app_header(header_model)
+    try:
+        return _run_repl(
             profile,
-            args.prompt,
-            args.verbose,
+            config,
             workspace,
+            args.verbose,
             schemas,
             tool_context,
             registry,
             ui,
+            mcp_tools=mcp_tools,
         )
-    ui.app_header(header_model)
-    return _run_repl(
-        profile,
-        config,
-        workspace,
-        args.verbose,
-        schemas,
-        tool_context,
-        registry,
-        ui,
-    )
+    finally:
+        if mcp_manager is not None:
+            mcp_manager.close()
 
 
 if __name__ == "__main__":

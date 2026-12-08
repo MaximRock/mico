@@ -10,13 +10,39 @@ from .themes import DEFAULT_THEME, ThemeError, get_theme
 DEFAULT_PROFILE = "ornith-35b"
 DEFAULT_BASE_URL = "http://127.0.0.1:8080/v1"
 DEFAULT_TEMPLATE_KWARGS = {"enable_thinking": False}
+DEFAULT_AGENTS_MAX_BYTES = 4096
 MODES = ("plan", "build")
+MCP_TYPES = ("stdio", "http")
 DEFAULT_MODE = "plan"
 
 _STRING_FIELDS = {"base_url", "model"}
 _INT_FIELDS = {"context", "input_budget", "max_tokens", "max_steps"}
 _FLOAT_FIELDS = {"temperature", "timeout_connect", "timeout_read"}
-_ALLOWED_TOP_LEVEL = {"default_profile", "profiles", "session_dir", "theme", "mode", "web"}
+_ALLOWED_TOP_LEVEL = {
+    "default_profile",
+    "profiles",
+    "session_dir",
+    "theme",
+    "mode",
+    "web",
+    "agents",
+    "ssh",
+    "mcp",
+}
+_AGENT_FIELDS = {"enabled", "max_bytes"}
+_SSH_FIELDS = {"enabled", "hosts", "connect_timeout", "command_timeout"}
+_SSH_HOST_FIELDS = {"target", "port", "identity", "roots"}
+_MCP_FIELDS = {
+    "type",
+    "command",
+    "url",
+    "headers",
+    "enabled",
+    "read_only",
+    "tools",
+    "timeout",
+    "allow_insecure",
+}
 
 
 class ConfigError(Exception):
@@ -39,6 +65,42 @@ class Profile:
 
 
 @dataclass(frozen=True)
+class AgentSettings:
+    enabled: bool = True
+    max_bytes: int = DEFAULT_AGENTS_MAX_BYTES
+
+
+@dataclass(frozen=True)
+class SSHHost:
+    target: str
+    port: int = 22
+    identity: str | None = None
+    roots: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class SSHSettings:
+    enabled: bool = False
+    hosts: dict[str, SSHHost] = field(default_factory=dict)
+    connect_timeout: float = 10.0
+    command_timeout: float = 60.0
+
+
+@dataclass(frozen=True)
+class MCPServer:
+    name: str
+    type: str = "stdio"
+    command: tuple[str, ...] = ()
+    url: str | None = None
+    headers: dict[str, str] = field(default_factory=dict)
+    enabled: bool = True
+    read_only: bool = False
+    tools: tuple[str, ...] = ()
+    timeout: float = 60.0
+    allow_insecure: bool = False
+
+
+@dataclass(frozen=True)
 class Config:
     default_profile: str
     session_dir: Path
@@ -46,6 +108,9 @@ class Config:
     theme: str = DEFAULT_THEME
     mode: str = DEFAULT_MODE
     web: bool = True
+    agents: AgentSettings = field(default_factory=AgentSettings)
+    ssh: SSHSettings = field(default_factory=SSHSettings)
+    mcp: dict[str, MCPServer] = field(default_factory=dict)
     source: Path | None = None
 
 
@@ -89,6 +154,234 @@ def _checked_mode(value: object, label: str) -> str:
             f"Неизвестный режим «{mode}». Доступны: {', '.join(MODES)}"
         )
     return mode
+
+
+def _checked_bool(value: object, label: str) -> bool:
+    if not isinstance(value, bool):
+        raise ConfigError(f"{label} должен быть true или false")
+    return value
+
+
+def _checked_int(value: object, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ConfigError(f"{label} должен быть целым числом")
+    return value
+
+
+def _checked_positive_int(value: object, label: str) -> int:
+    number = _checked_int(value, label)
+    if number <= 0:
+        raise ConfigError(f"{label} должен быть больше нуля")
+    return number
+
+
+def _checked_positive_number(value: object, label: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ConfigError(f"{label} должен быть числом")
+    number = float(value)
+    if number <= 0:
+        raise ConfigError(f"{label} должен быть больше нуля")
+    return number
+
+
+def _checked_string(value: object, label: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ConfigError(f"{label} должен быть непустой строкой")
+    return value.strip()
+
+
+def _checked_name(value: object, label: str) -> str:
+    text = _checked_string(value, label)
+    if any(char.isspace() or ord(char) < 32 for char in text):
+        raise ConfigError(
+            f"{label} не должен содержать пробелов и управляющих символов"
+        )
+    return text
+
+
+def _checked_roots(value: object, label: str) -> tuple[str, ...]:
+    if not isinstance(value, list):
+        raise ConfigError(f"{label} должен быть списком")
+    roots: list[str] = []
+    for index, item in enumerate(value):
+        root = _checked_string(item, f"{label}[{index}]")
+        if not root.startswith("/"):
+            raise ConfigError(f"{label}[{index}] должен быть абсолютным путём")
+        roots.append(root)
+    return tuple(roots)
+
+
+def _agents_from_dict(raw: object, label: str) -> AgentSettings:
+    if isinstance(raw, bool):
+        return AgentSettings(enabled=raw)
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{label} должен быть true/false или объектом")
+    unknown = set(raw) - _AGENT_FIELDS
+    if unknown:
+        raise ConfigError(
+            f"{label}: неизвестные поля: {', '.join(sorted(unknown))}"
+        )
+    enabled = _checked_bool(raw.get("enabled", True), f"{label}.enabled")
+    max_bytes = _checked_positive_int(
+        raw.get("max_bytes", DEFAULT_AGENTS_MAX_BYTES), f"{label}.max_bytes"
+    )
+    return AgentSettings(enabled=enabled, max_bytes=max_bytes)
+
+
+def _ssh_host_from_dict(raw: object, label: str) -> SSHHost:
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{label} должен быть объектом")
+    unknown = set(raw) - _SSH_HOST_FIELDS
+    if unknown:
+        raise ConfigError(
+            f"{label}: неизвестные поля: {', '.join(sorted(unknown))}"
+        )
+    target = _checked_string(raw.get("target"), f"{label}.target")
+    if target.startswith("-") or any(char.isspace() for char in target):
+        raise ConfigError(
+            f"{label}.target не должен начинаться с дефиса и содержать пробелы"
+        )
+    port = _checked_int(raw.get("port", 22), f"{label}.port")
+    if not 1 <= port <= 65535:
+        raise ConfigError(f"{label}.port должен быть от 1 до 65535")
+    identity_raw = raw.get("identity")
+    identity = None
+    if identity_raw is not None:
+        identity = _checked_string(identity_raw, f"{label}.identity")
+    roots = _checked_roots(raw.get("roots", []), f"{label}.roots")
+    return SSHHost(target=target, port=port, identity=identity, roots=roots)
+
+
+def _ssh_from_dict(raw: object, label: str) -> SSHSettings:
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{label} должен быть объектом")
+    unknown = set(raw) - _SSH_FIELDS
+    if unknown:
+        raise ConfigError(
+            f"{label}: неизвестные поля: {', '.join(sorted(unknown))}"
+        )
+    enabled = _checked_bool(raw.get("enabled", False), f"{label}.enabled")
+    hosts_raw = raw.get("hosts", {})
+    if not isinstance(hosts_raw, dict):
+        raise ConfigError(f"{label}.hosts должен быть объектом")
+    hosts: dict[str, SSHHost] = {}
+    for name, host_raw in hosts_raw.items():
+        clean = _checked_name(name, f"{label}.hosts: имя хоста")
+        hosts[clean] = _ssh_host_from_dict(host_raw, f"{label}.hosts.{clean}")
+    connect_timeout = _checked_positive_number(
+        raw.get("connect_timeout", 10.0), f"{label}.connect_timeout"
+    )
+    command_timeout = _checked_positive_number(
+        raw.get("command_timeout", 60.0), f"{label}.command_timeout"
+    )
+    return SSHSettings(
+        enabled=enabled,
+        hosts=hosts,
+        connect_timeout=connect_timeout,
+        command_timeout=command_timeout,
+    )
+
+
+def _mcp_server_from_dict(name: str, raw: object, label: str) -> MCPServer:
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{label} должен быть объектом")
+    unknown = set(raw) - _MCP_FIELDS
+    if unknown:
+        raise ConfigError(
+            f"{label}: неизвестные поля: {', '.join(sorted(unknown))}"
+        )
+    mcp_type = raw.get("type")
+    if mcp_type is None:
+        if "command" in raw and "url" not in raw:
+            mcp_type = "stdio"
+        elif "url" in raw and "command" not in raw:
+            mcp_type = "http"
+        else:
+            raise ConfigError(f"{label}: укажи type: stdio или http")
+    mcp_type = _checked_string(mcp_type, f"{label}.type")
+    if mcp_type not in MCP_TYPES:
+        raise ConfigError(
+            f"{label}.type должен быть одним из: {', '.join(MCP_TYPES)}"
+        )
+    command: tuple[str, ...] = ()
+    if "command" in raw:
+        raw_command = raw["command"]
+        if not isinstance(raw_command, list) or not raw_command:
+            raise ConfigError(f"{label}.command должен быть непустым списком")
+        command = tuple(
+            _checked_string(item, f"{label}.command[{index}]")
+            for index, item in enumerate(raw_command)
+        )
+    url: str | None = None
+    if "url" in raw:
+        url = _checked_string(raw["url"], f"{label}.url")
+        if not url.startswith(("http://", "https://")):
+            raise ConfigError(
+                f"{label}.url должен начинаться с http:// или https://"
+            )
+    headers: dict[str, str] = {}
+    if "headers" in raw:
+        raw_headers = raw["headers"]
+        if not isinstance(raw_headers, dict):
+            raise ConfigError(f"{label}.headers должен быть объектом")
+        for key, value in raw_headers.items():
+            header = _checked_string(key, f"{label}.headers: имя")
+            if not isinstance(value, str) or not value.strip():
+                raise ConfigError(
+                    f"{label}.headers.{header} должен быть непустой строкой"
+                )
+            headers[header] = value
+    enabled = _checked_bool(raw.get("enabled", True), f"{label}.enabled")
+    read_only = _checked_bool(raw.get("read_only", False), f"{label}.read_only")
+    tools: tuple[str, ...] = ()
+    if "tools" in raw:
+        raw_tools = raw["tools"]
+        if not isinstance(raw_tools, list):
+            raise ConfigError(f"{label}.tools должен быть списком")
+        tools = tuple(
+            _checked_string(item, f"{label}.tools[{index}]")
+            for index, item in enumerate(raw_tools)
+        )
+    timeout = _checked_positive_number(raw.get("timeout", 60.0), f"{label}.timeout")
+    allow_insecure = _checked_bool(
+        raw.get("allow_insecure", False), f"{label}.allow_insecure"
+    )
+    if mcp_type == "stdio":
+        if not command:
+            raise ConfigError(f"{label}: для stdio нужен command")
+        if url is not None:
+            raise ConfigError(f"{label}: для stdio не нужен url")
+        if headers:
+            raise ConfigError(f"{label}: headers поддерживаются только для http")
+    else:
+        if not url:
+            raise ConfigError(f"{label}: для http нужен url")
+        if command:
+            raise ConfigError(f"{label}: для http не нужен command")
+    return MCPServer(
+        name=name,
+        type=mcp_type,
+        command=command,
+        url=url,
+        headers=headers,
+        enabled=enabled,
+        read_only=read_only,
+        tools=tools,
+        timeout=timeout,
+        allow_insecure=allow_insecure,
+    )
+
+
+def _mcp_from_dict(raw: object, label: str) -> dict[str, MCPServer]:
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{label} должен быть объектом")
+    servers: dict[str, MCPServer] = {}
+    for name, server_raw in raw.items():
+        clean = _checked_name(name, f"{label}: имя сервера")
+        servers[clean] = _mcp_server_from_dict(
+            clean, server_raw, f"{label}.{clean}"
+        )
+    return servers
 
 
 def _validate_profile(profile: Profile) -> None:
@@ -163,6 +456,9 @@ def load_config(path: Path | None = None) -> Config:
     theme = DEFAULT_THEME
     mode = DEFAULT_MODE
     web = True
+    agents = AgentSettings()
+    ssh_settings = SSHSettings()
+    mcp_servers: dict[str, MCPServer] = {}
     session_dir = state_dir() / "sessions"
     exists = source.exists()
     if exists:
@@ -223,6 +519,12 @@ def load_config(path: Path | None = None) -> Config:
             if not isinstance(raw_web, bool):
                 raise ConfigError(f"Конфиг {source}: web должен быть true или false")
             web = raw_web
+        if "agents" in data:
+            agents = _agents_from_dict(data["agents"], f"Конфиг {source}: agents")
+        if "ssh" in data:
+            ssh_settings = _ssh_from_dict(data["ssh"], f"Конфиг {source}: ssh")
+        if "mcp" in data:
+            mcp_servers = _mcp_from_dict(data["mcp"], f"Конфиг {source}: mcp")
     elif explicit:
         raise ConfigError(f"Конфиг не найден: {source}")
     return Config(
@@ -232,6 +534,9 @@ def load_config(path: Path | None = None) -> Config:
         theme=theme,
         mode=mode,
         web=web,
+        agents=agents,
+        ssh=ssh_settings,
+        mcp=mcp_servers,
         source=source if exists else None,
     )
 
@@ -281,21 +586,53 @@ def select_mode(config: Config, name: str | None = None) -> str:
     return _checked_mode(mode, "Режим")
 
 
-_WEB_ENV_TRUE = {"1", "true", "yes", "on"}
-_WEB_ENV_FALSE = {"0", "false", "no", "off"}
+_ENV_TRUE = {"1", "true", "yes", "on"}
+_ENV_FALSE = {"0", "false", "no", "off"}
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    env = os.environ.get(name)
+    if not env:
+        return default
+    normalized = env.strip().lower()
+    if normalized in _ENV_TRUE:
+        return True
+    if normalized in _ENV_FALSE:
+        return False
+    raise ConfigError(
+        f"{name} должен быть 1/true/yes/on или 0/false/no/off"
+    )
 
 
 def select_web(config: Config, flag: bool | None = None) -> bool:
     if flag is not None:
         return flag
-    env = os.environ.get("MICO_WEB")
-    if env:
-        normalized = env.strip().lower()
-        if normalized in _WEB_ENV_TRUE:
-            return True
-        if normalized in _WEB_ENV_FALSE:
-            return False
-        raise ConfigError(
-            "MICO_WEB должен быть 1/true/yes/on или 0/false/no/off"
-        )
-    return config.web
+    return _env_bool("MICO_WEB", config.web)
+
+
+def select_agents(config: Config, flag: bool | None = None) -> bool:
+    if flag is not None:
+        return flag
+    return _env_bool("MICO_AGENTS", config.agents.enabled)
+
+
+def select_ssh(config: Config, flag: bool | None = None) -> SSHSettings:
+    if flag is not None:
+        enabled = flag
+    else:
+        enabled = _env_bool("MICO_SSH", config.ssh.enabled)
+    return replace(config.ssh, enabled=enabled)
+
+
+def select_mcp(
+    config: Config, flag: bool | None = None
+) -> dict[str, MCPServer]:
+    if flag is not None:
+        enabled = flag
+    else:
+        enabled = _env_bool("MICO_MCP", False)
+    if not enabled:
+        return {}
+    return {
+        name: server for name, server in config.mcp.items() if server.enabled
+    }
