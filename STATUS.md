@@ -2,11 +2,11 @@
 
 ## Сейчас
 
-- Этап: расширение 0.3 — этап 9 закрыт; MCP stdio/HTTP и свои `mico-system`, `mico-project`, `mico-notes`
+- Этап: расширение 0.3 — этап 11 закрыт; версия 0.3.0, документация и финальная проверка
 - Модель: Ornith-1.5-35B Q4_K_M (профиль `ornith-35b` по умолчанию)
 - Сервер: запущен, `http://127.0.0.1:8080`, `/health` — ok, `n_ctx=16384`
-- Последняя проверка: 519 тестов; этап 9 расширения 0.3 (`mico-project` и `mico-notes`); `nix build --offline` (mico 0.2.0) — OK
-- Следующее действие: обкатка этапов 1–9; этап 10 (`mico-nixos`) отложен и делается только если `rime` не заработает; живой SSH — после добавления хоста в конфиг
+- Последняя проверка: 519 тестов; `nix build --offline` (mico 0.3.0) — OK; живая SSH-проверка на `root@88.218.93.5`; smoke на живой модели 6/6
+- Следующее действие: обкатка 0.3.0 на реальных задачах; этап 10 (`mico-nixos`) отложен и делается только если `rime` не заработает
 - План расширения: `docs/roadmap.md` (локально, `docs/` вне git)
 - Итог P5: 38 тестов, smoke 6/6, сравнение 5/5, `nix build` и `nix run` работают
 - Доработки: сжатие результатов, UTF-8, IUTF8, короткая история, полный файл; 71 тест
@@ -651,6 +651,16 @@ Bing отдаёт пустую или отравленную выдачу, DDG �
 - [ ] Вернуться к этапу, только если `rime` не заработает или не покроет нужное
 - [ ] Причина: `rime` уже даёт MCP-инструменты для Nix/NixOS; свой сервер нужен как запасной вариант
 
+### Этап 11 — документация и финальная проверка
+
+- [x] Хост `server` (`root@88.218.93.5`, ключ `~/.ssh/id_ed25519`, roots `/etc`, `/var/log`, `/tmp`) добавлен в `~/.config/mico/config.json`, не в репозиторий
+- [x] Живая проверка SSH: `info`, `read`, `run` в `plan`, запрет пути вне `roots`; `write` в `/tmp` с подтверждением проверен и удалён
+- [x] `README.md`: plan-команды, SSH, `mico-agents.md`, MCP, свои серверы; `PLAN.md`: таблицы инструментов, модулей и принципов
+- [x] `docs/ssh.md`, `docs/mcp.md`, `docs/agents.md`
+- [x] Полный набор: 519 тестов — OK
+- [x] `nix build --offline` — OK; `nix run --offline . -- --version` — `mico 0.3.0`
+- [x] Smoke на живой модели (`scripts/smoke.py`) — 6/6; `plan`-чтение и `mico-system` вживую проверены
+
 ## Журнал
 
 | Дата | Этап | Что сделано | Что дальше |
@@ -716,3 +726,4 @@ Bing отдаёт пустую или отравленную выдачу, DDG �
 | 08-12 | 0.3 | этап 7 расширения: HTTP-MCP в `mcp.py`, JSON/SSE, `Mcp-Session-Id`, `MCP-Protocol-Version`, `DELETE`, HTTPS/`allow_insecure`, `${ENV}` в заголовках, запрет редиректов; 483 теста, `nix build --offline` — OK | этап 8: MCP mico-system |
 | 08-12 | 0.3 | этап 8 расширения: `mcp/common.py` и `mcp/mico_system.py`, `system_info`/`service_status`/`failed_services`/`list_generations`, только чтение, команда `mico-mcp-system`, 15 тестов процесса, живое подключение через mico; 498 тестов, `nix build --offline` — OK | этап 9: mico-project и mico-notes |
 | 08-12 | 0.3 | этап 9 расширения: `mcp/mico_project.py` (`project_map`, `find_todos`, `git_summary`, `recent_files`) и `mcp/mico_notes.py` (`note_add`/`note_search`/`note_list`, `.mico/notes.jsonl`), sandbox и защита от симлинков, команды `mico-mcp-project`/`mico-mcp-notes`, 21 новый тест, живое подключение; 519 тестов, `nix build --offline` — OK | этап 10: опциональный mico-nixos |
+| 10-12 | 0.3 | этап 11: хост `server` в конфиг mico, живая SSH-проверка (`info`/`read`/`run`/`write`, запрет вне `roots`), `docs/agents.md`, обновлены `PLAN.md` и README, версия 0.3.0; 519 тестов, `nix build --offline` — OK; smoke 6/6 после запуска llama-server | обкатка на живой модели; этап 10 — только если `rime` не заработает |

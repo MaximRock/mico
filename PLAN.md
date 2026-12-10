@@ -23,14 +23,18 @@ CLI-агент, который стабильно работает с модел
 ## Принципы
 
 1. Агент проектируется под модель: короткий системный промпт (10–15 строк),
-   семь базовых инструментов плюс опциональные группы SSH/MCP, жёсткий
+   семь базовых инструментов (в `plan` — пять: без `write_file` и с
+   read-only `bash`) плюс опциональные группы SSH/MCP, жёсткий
    бюджет контекста. Сетевые инструменты —
    пара `web_search`/`fetch_url`, отключаются целиком флагом `--no-web`.
+   MCP ограничен шестью инструментами и 25% бюджета входа на схемы.
 2. Один запрос пользователя = один ограниченный цикл (`MAX_STEPS`).
    Повторы и мусор в аргументах пресекаются кодом, а не просьбами в промпте.
 3. Результаты инструментов обрезаются и форматируются компактно (`path:line: текст`).
-4. Read-only по умолчанию; запись и bash — только с подтверждением пользователя.
+4. Read-only по умолчанию; запись, выполнение и удалённые действия
+   требуют подтверждения пользователя.
 5. Простота важнее фич: stdlib, без векторного RAG, стриминга и плагинов в v0.1.
+   MCP-серверы в комплекте — узкие, самописные и read-only, где возможно.
 
 ## Архитектура (модули)
 
@@ -50,17 +54,29 @@ mico/
 │   └── compare.py    # сравнение с opencode
 ├── docs/
 │   ├── llama-server.md  # результаты проверки сервера
-│   ├── benchmark.md    # токены, скорость, smoke
-│   └── comparison.md   # сравнение с opencode
+│   ├── ssh.md           # SSH-инструмент и безопасность
+│   ├── agents.md        # mico-agents.md
+│   ├── mcp.md           # MCP: stdio/HTTP и свои серверы
+│   ├── benchmark.md     # токены, скорость, smoke
+│   └── comparison.md    # сравнение с opencode
 ├── src/mico/
 │   ├── __main__.py   # точка входа, CLI-флаги, REPL
 │   ├── config.py     # конфиг (JSON), профили моделей и серверов
+│   ├── agents.py     # глобальные и проектные mico-agents.md
+│   ├── commands.py   # read-only белый список команд для plan
+│   ├── ssh.py        # SSH apply: info/read/run/write
+│   ├── mcp.py        # MCP-клиент stdio/HTTP, менеджер серверов
 │   ├── llm.py        # HTTP-клиент OpenAI-совместимого API
 │   ├── context.py    # оценка токенов, бюджет, обрезка истории
 │   ├── session.py    # сессии в JSONL, имена, /resume, /delete, /rename
 │   ├── memory.py     # недавние пути и поиск по старой истории
 │   ├── tools.py      # реестр инструментов + реализации
 │   └── agent.py      # агентный цикл, защита от циклов
+├── mcp/
+│   ├── common.py       # общий stdio JSON-RPC цикл
+│   ├── mico_system.py  # system_info, service_status, failed_services, generations
+│   ├── mico_project.py # project_map, find_todos, git_summary, recent_files
+│   └── mico_notes.py   # note_add, note_search, note_list (.mico/notes.jsonl)
 └── tests/
     ├── test_config.py
     ├── test_core.py  # trim, повторы, аргументы
@@ -85,17 +101,37 @@ mico/
 | Thinking | отключён: в каждом запросе `chat_template_kwargs: {"enable_thinking": false}` |
 | Стоп-условие | ответ модели без tool_calls = финальный ответ |
 
-## Инструменты v0.1
+## Инструменты
+
+Базовые инструменты (группа `core`):
 
 | Инструмент | Права | Примечание |
 |---|---|---|
 | `read_file(path, start, end)` | чтение | нумерация строк в выводе |
 | `list_files(path, depth)` | чтение | глубина до 3, до 300 записей |
 | `grep(pattern, path, include)` | чтение | `rg`, запасной `grep`; вывод `path:line: текст` |
-| `write_file(path, content)` | запись | diff + подтверждение `y/N`, атомарная запись |
-| `bash(command)` | выполнение | подтверждение, таймаут 60 с, обрезка вывода |
-| `web_search(query, limit)` | сеть | поиск без ключей: Bing → DDG → Marginalia → Google News; релевантность; отключается `--no-web` |
+| `write_file(path, content)` | запись | только `build`; diff + подтверждение `y/N`, атомарная запись |
+| `bash(command)` | выполнение | `shell=False`; в `plan` — только read-only белый список внутри workspace, в `build` — любая команда с подтверждением |
+
+Сетевые инструменты (группа `web`, отключаются `--no-web`):
+
+| Инструмент | Права | Примечание |
+|---|---|---|
+| `web_search(query, limit)` | сеть | поиск без ключей: Bing → DDG → Marginalia → Google News; релевантность |
 | `fetch_url(url)` | сеть | только публичные http(s), запрет приватных IP, 2 МБ / 15 с, HTML → текст |
+
+Опциональные группы:
+
+| Группа | Инструменты | Примечание |
+|---|---|---|
+| `ssh` | `ssh(action, host, path, command, content)` | включён только конфигом/`--ssh`; `info`/`read`/`run` в `plan`, `write` только в `build` с `confirm_remote`; `roots` — ограничитель путей, а не песочница |
+| `mcp:<server>` | `mcp_<server>_<tool>(...)` | stdio/Streamable HTTP; максимум 6 инструментов, схемы — не больше 25% бюджета входа (`--force-mcp` отменяет); `read_only: true` разрешает `plan`, остальные — только `build` с `confirm_remote` |
+
+Свои MCP-серверы в комплекте (`mcp/`): `mico-system` (только чтение),
+`mico-project` (только чтение, sandbox внутри workspace) и `mico-notes`
+(пишет только в `<workspace>/.mico/notes.jsonl`). Проектный
+`.mico/mcp.json` только выбирает доверенные серверы и инструменты — команды
+и URL в нём запрещены.
 
 Схемы и описания инструментов — на английском, одна строка на инструмент.
 Пути — только внутри папки проекта, если не указан отдельный флаг.

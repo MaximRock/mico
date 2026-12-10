@@ -37,7 +37,7 @@
       mico-mcp-notes-dev = mcp-dev "mico-mcp-notes" "mcp.mico_notes";
       mico = pkgs.python3Packages.buildPythonApplication {
         pname = "mico";
-        version = "0.2.0";
+        version = "0.3.0";
         pyproject = true;
         src = self;
         build-system = with pkgs.python3Packages; [ setuptools ];
