@@ -14,10 +14,11 @@ CLI-агент, который стабильно работает с модел
 ## Железо и среда
 
 - RX 6600 8 ГБ (gfx1032 → `HSA_OVERRIDE_GFX_VERSION=10.3.0`), i5-12600K, 31 ГБ RAM.
-- llama-server 0.8.0 на `127.0.0.1:8080`, OpenAI-совместимый API. `--jinja`
+- llama-server 1.1.1 (build 12977) на `127.0.0.1:8080`, OpenAI-совместимый API. `--jinja`
   включён по умолчанию, но указываем явно.
-- Текущая модель — Ornith-1.5-35B Q4_K_M (контекст 16k, CPU MoE).
-  Ранее: Qwen3.5-9B для разведки и Qwen3-Coder-30B-A3B.
+- Текущая модель — Inkling-2-Mini UD-Q4_K_M (профиль `inkling-mini`, дефолт в
+  пользовательском конфиге; `--n-gpu-layers 20 --cpu-moe`, контекст 16k).
+  Ранее основная: Ornith-1.5-35B Q4_K_M; ещё раньше Qwen3.5-9B и Qwen3-Coder-30B-A3B.
 - NixOS, flake devShell. Стек: Python 3, `requests`, стандартная библиотека.
 
 ## Принципы

@@ -3,10 +3,10 @@
 ## Сейчас
 
 - Этап: расширение 0.3 — этап 11 закрыт; версия 0.3.0, документация и финальная проверка
-- Модель: Ornith-1.5-35B Q4_K_M (профиль `ornith-35b` по умолчанию)
-- Сервер: запущен, `http://127.0.0.1:8080`, `/health` — ok, `n_ctx=16384`
-- Последняя проверка: 519 тестов; `nix build --offline` (mico 0.3.0) — OK; живая SSH-проверка на `root@88.218.93.5`; smoke на живой модели 6/6
-- Следующее действие: обкатка 0.3.0 на реальных задачах; этап 10 (`mico-nixos`) отложен и делается только если `rime` не заработает
+- Модель: Inkling-2-Mini UD-Q4_K_M (профиль `inkling-mini`; дефолт — в пользовательском конфиге, кодовый `DEFAULT_PROFILE` пока `ornith-35b`)
+- Сервер: запущен с Inkling, `http://127.0.0.1:8080`, `/health` — ok, `n_ctx=16384`, `--n-gpu-layers 20 --cpu-moe`
+- Последняя проверка: 520 тестов; `nix build` (mico 0.3.0) — OK; smoke на Inkling 6/6 дважды; Ornith baseline в тот же день — 5/6
+- Следующее действие: обкатка Inkling на реальных задачах; откат — сервер с Ornith и `--profile ornith-35b`; этап 10 (`mico-nixos`) отложен и делается только если `rime` не заработает
 - План расширения: `docs/roadmap.md` (локально, `docs/` вне git)
 - Итог P5: 38 тестов, smoke 6/6, сравнение 5/5, `nix build` и `nix run` работают
 - Доработки: сжатие результатов, UTF-8, IUTF8, короткая история, полный файл; 71 тест
@@ -661,6 +661,34 @@ Bing отдаёт пустую или отравленную выдачу, DDG �
 - [x] `nix build --offline` — OK; `nix run --offline . -- --version` — `mico 0.3.0`
 - [x] Smoke на живой модели (`scripts/smoke.py`) — 6/6; `plan`-чтение и `mico-system` вживую проверены
 
+## Модель Inkling-2-Mini
+
+План: `/home/max/.opencode/plan/inkling-2-mini.md`. Файл:
+`~/models/inkling-2-mini/Inkling-2-Mini-UD-Q4_K_M.gguf` (16 610 544 608 байт) —
+только из `Mainline_Support/` репозитория `unsloth/Inkling-2-Mini-GGUF`,
+скачан curl с `-4` (прокси happ-xray рвал TLS на IPv6; `hf`/nix shell не взлетели),
+`.gguf_file` переименован в `.gguf`. `mmproj` не нужен: mico текстовый.
+
+- [x] Этап A: файл скачан, размер совпал с карточкой; сервер поднялся только с
+      `--n-gpu-layers 20 --cpu-moe` (с 99 — OOM буферов графа 7,1 ГБ на RX 6600 8 ГБ)
+- [x] Sanity: ответ ровно «OK», каши старой сборки (< b12611, ppl ~130) нет; сборка 12977 содержит fix
+- [x] Этап B: `scripts/probe.py` дополнен проверками `reasoning_effort` 0.0/`"none"`;
+      прогон в `tests/fixtures/llama-inkling`: tool_calls forced=1, natural=1, parallel=2,
+      аргументы верные; `enable_thinking` шаблоном игнорируется, `reasoning_effort`
+      через `chat_template_kwargs` доходит до шаблона (apply-template: «level: 0»),
+      но reasoning не обнуляет: ~45–85 токенов на короткий запрос при любом усилии
+- [x] Скорость: генерация ~8,0–8,5 ток/с (ngl=20, cpu-moe); число замерено, тюнинг ngl отложен
+- [x] Этап C: smoke 6/6 на временном профиле при `temperature 0.3` (вендорские 1.0 не понадобились);
+      русский и plan-режим вживую работают; Ornith baseline тем же днём — 5/6
+- [x] Этап D: профиль `inkling-mini` в `default_profiles()` (`reasoning_effort: 0.0` +
+      `enable_thinking: false` — второй ключ для Qwen/Ornith, Inkling его игнорирует);
+      `llm.chat()` срезает `reasoning_content`/`reasoning`, чтобы они не копились в истории;
+      новый `tests/test_llm.py`; 520 тестов — OK; `nix build` — OK (`--offline` упирается
+      в TLS к cache.nixos.org, не в код)
+- [x] Этап E: повторный smoke 6/6 через встроенный профиль; `default_profile: "inkling-mini"`
+      в пользовательском конфиге (бэкап `config.json.bak-before-inkling` рядом);
+      сервер Inkling оставлен запущенным; откат — сервер с Ornith + `--profile ornith-35b`
+
 ## Журнал
 
 | Дата | Этап | Что сделано | Что дальше |
@@ -727,3 +755,4 @@ Bing отдаёт пустую или отравленную выдачу, DDG �
 | 08-12 | 0.3 | этап 8 расширения: `mcp/common.py` и `mcp/mico_system.py`, `system_info`/`service_status`/`failed_services`/`list_generations`, только чтение, команда `mico-mcp-system`, 15 тестов процесса, живое подключение через mico; 498 тестов, `nix build --offline` — OK | этап 9: mico-project и mico-notes |
 | 08-12 | 0.3 | этап 9 расширения: `mcp/mico_project.py` (`project_map`, `find_todos`, `git_summary`, `recent_files`) и `mcp/mico_notes.py` (`note_add`/`note_search`/`note_list`, `.mico/notes.jsonl`), sandbox и защита от симлинков, команды `mico-mcp-project`/`mico-mcp-notes`, 21 новый тест, живое подключение; 519 тестов, `nix build --offline` — OK | этап 10: опциональный mico-nixos |
 | 10-12 | 0.3 | этап 11: хост `server` в конфиг mico, живая SSH-проверка (`info`/`read`/`run`/`write`, запрет вне `roots`), `docs/agents.md`, обновлены `PLAN.md` и README, версия 0.3.0; 519 тестов, `nix build --offline` — OK; smoke 6/6 после запуска llama-server | обкатка на живой модели; этап 10 — только если `rime` не заработает |
+| 11-12 | — | модель Inkling-2-Mini UD-Q4_K_M: файл из `Mainline_Support` (16,6 ГБ), сервер ngl=20 (99 — OOM), probe с `reasoning_effort` в `tests/fixtures/llama-inkling`, ~8,3 ток/с; профиль `inkling-mini` в коде, `llm.chat()` срезает reasoning, smoke 6/6 дважды при `temperature 0.3`, Ornith baseline 5/6; 520 тестов, `nix build` — OK; дефолт в пользовательском конфиге — `inkling-mini` | обкатка Inkling на реальных задачах |

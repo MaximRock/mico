@@ -1,0 +1,150 @@
+{
+  "server_root": "http://127.0.0.1:8080",
+  "api": "http://127.0.0.1:8080/v1",
+  "model": "/home/max/models/inkling-2-mini/Inkling-2-Mini-UD-Q4_K_M.gguf",
+  "context_size": 16384,
+  "timeout_seconds": 600,
+  "checks": [
+    {
+      "name": "health",
+      "status": 200,
+      "error": null
+    },
+    {
+      "name": "models",
+      "status": 200,
+      "error": null
+    },
+    {
+      "name": "props",
+      "status": 200,
+      "error": null
+    },
+    {
+      "name": "chat_plain",
+      "status": 200,
+      "elapsed_seconds": 2.81,
+      "tool_calls": 0,
+      "finish_reason": "length",
+      "reasoning": true,
+      "tool_text": false
+    },
+    {
+      "name": "chat_tool_forced",
+      "status": 200,
+      "elapsed_seconds": 18.26,
+      "tool_calls": 1,
+      "finish_reason": "tool_calls",
+      "reasoning": true,
+      "tool_text": false
+    },
+    {
+      "name": "chat_tool_natural",
+      "status": 200,
+      "elapsed_seconds": 15.06,
+      "tool_calls": 1,
+      "finish_reason": "tool_calls",
+      "reasoning": true,
+      "tool_text": false
+    },
+    {
+      "name": "chat_tool_parallel",
+      "status": 200,
+      "elapsed_seconds": 13.15,
+      "tool_calls": 2,
+      "finish_reason": "tool_calls",
+      "reasoning": true,
+      "tool_text": false
+    },
+    {
+      "name": "chat_no_tools",
+      "status": 200,
+      "elapsed_seconds": 2.12,
+      "tool_calls": 0,
+      "finish_reason": "length",
+      "reasoning": true,
+      "tool_text": false
+    },
+    {
+      "name": "chat_tool_choice_none",
+      "status": 200,
+      "elapsed_seconds": 10.37,
+      "tool_calls": 0,
+      "finish_reason": "stop",
+      "reasoning": true,
+      "tool_text": false
+    },
+    {
+      "name": "chat_direct",
+      "status": 200,
+      "elapsed_seconds": 6.02,
+      "tool_calls": 0,
+      "finish_reason": "stop",
+      "reasoning": true,
+      "tool_text": false
+    },
+    {
+      "name": "chat_thinking_on",
+      "status": 200,
+      "elapsed_seconds": 6.03,
+      "tool_calls": 0,
+      "finish_reason": "stop",
+      "reasoning": true,
+      "tool_text": false
+    },
+    {
+      "name": "chat_thinking_off",
+      "status": 200,
+      "elapsed_seconds": 6.06,
+      "tool_calls": 0,
+      "finish_reason": "stop",
+      "reasoning": true,
+      "tool_text": false
+    },
+    {
+      "name": "chat_thinking_off_alt",
+      "status": 200,
+      "elapsed_seconds": 6.13,
+      "tool_calls": 0,
+      "finish_reason": "stop",
+      "reasoning": true,
+      "tool_text": false
+    },
+    {
+      "name": "chat_effort_off",
+      "status": 200,
+      "elapsed_seconds": 6.1,
+      "tool_calls": 0,
+      "finish_reason": "stop",
+      "reasoning": true,
+      "tool_text": false
+    },
+    {
+      "name": "chat_effort_none",
+      "status": 200,
+      "elapsed_seconds": 5.58,
+      "tool_calls": 0,
+      "finish_reason": "stop",
+      "reasoning": true,
+      "tool_text": false
+    },
+    {
+      "name": "chat_final_no_tools",
+      "status": 200,
+      "elapsed_seconds": 19.85,
+      "tool_calls": 0,
+      "finish_reason": "stop",
+      "reasoning": true,
+      "tool_text": false
+    },
+    {
+      "name": "chat_overflow",
+      "status": 200,
+      "elapsed_seconds": 153.84,
+      "tool_calls": 0,
+      "finish_reason": "length",
+      "reasoning": true,
+      "tool_text": false
+    }
+  ]
+}

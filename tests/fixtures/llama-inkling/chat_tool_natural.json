@@ -1,0 +1,51 @@
+{
+  "status": 200,
+  "elapsed_seconds": 15.06,
+  "response": {
+    "choices": [
+      {
+        "finish_reason": "tool_calls",
+        "index": 0,
+        "message": {
+          "role": "assistant",
+          "content": "",
+          "reasoning_content": "The user wants me to use probe_read for /etc/hostname and probe_list for /etc. Call both tools in one response. Let me do that.",
+          "tool_calls": [
+            {
+              "type": "function",
+              "function": {
+                "name": "probe_read",
+                "arguments": "{\"path\":\"/etc/hostname\"}"
+              },
+              "id": "t7eC5ykwLnnWCA5NO4kbtvuKJNmKF9dl"
+            }
+          ]
+        }
+      }
+    ],
+    "created": 1797013664,
+    "model": "/home/max/models/inkling-2-mini/Inkling-2-Mini-UD-Q4_K_M.gguf",
+    "system_fingerprint": "b12977-1579b02",
+    "object": "chat.completion",
+    "usage": {
+      "completion_tokens": 72,
+      "prompt_tokens": 242,
+      "total_tokens": 314,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      }
+    },
+    "id": "chatcmpl-s98O12ExBrTLY8jZPEXf99PNgjyeqUBc",
+    "timings": {
+      "cache_n": 0,
+      "prompt_n": 242,
+      "prompt_ms": 6200.844,
+      "prompt_per_token_ms": 25.623322314049588,
+      "prompt_per_second": 39.02694536421171,
+      "predicted_n": 72,
+      "predicted_ms": 8844.538,
+      "predicted_per_token_ms": 124.57095774647888,
+      "predicted_per_second": 8.027553276383683
+    }
+  }
+}

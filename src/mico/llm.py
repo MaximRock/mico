@@ -173,5 +173,12 @@ def chat(
     message = first.get("message") if isinstance(first, dict) else None
     if not isinstance(message, dict):
         raise LLMError("Сервер вернул ответ без message.")
+    # Thinking в mico всегда выключен на уровне запроса, а обратно от сервера
+    # reasoning всё равно может прийти (Inkling). Не тащим его в историю и сессии.
+    message = {
+        key: value
+        for key, value in message.items()
+        if key not in ("reasoning_content", "reasoning")
+    }
     usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
     return message, usage

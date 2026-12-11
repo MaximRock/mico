@@ -1,0 +1,41 @@
+{
+  "status": 200,
+  "elapsed_seconds": 10.37,
+  "response": {
+    "choices": [
+      {
+        "finish_reason": "stop",
+        "index": 0,
+        "message": {
+          "role": "assistant",
+          "content": "",
+          "reasoning_content": "The user asks to read /etc/hostname using the tool. We have probe_read tool. Need use it. Then answer with contents. Need be careful: probe_read reads small text file. Let's call."
+        }
+      }
+    ],
+    "created": 1797013690,
+    "model": "/home/max/models/inkling-2-mini/Inkling-2-Mini-UD-Q4_K_M.gguf",
+    "system_fingerprint": "b12977-1579b02",
+    "object": "chat.completion",
+    "usage": {
+      "completion_tokens": 84,
+      "prompt_tokens": 131,
+      "total_tokens": 215,
+      "prompt_tokens_details": {
+        "cached_tokens": 127
+      }
+    },
+    "id": "chatcmpl-FQuqhe0Xiujol1nrWkUlAX9nLJ8VxHqC",
+    "timings": {
+      "cache_n": 127,
+      "prompt_n": 4,
+      "prompt_ms": 257.661,
+      "prompt_per_token_ms": 64.41525,
+      "prompt_per_second": 15.524274143157093,
+      "predicted_n": 84,
+      "predicted_ms": 10101.212,
+      "predicted_per_token_ms": 121.70134939759036,
+      "predicted_per_second": 8.216835761886792
+    }
+  }
+}

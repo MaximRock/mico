@@ -124,6 +124,12 @@ def default_profiles() -> dict[str, Profile]:
         ),
         "qwen3-coder-30b": Profile(name="qwen3-coder-30b"),
         "qwen36-35b": Profile(name="qwen36-35b"),
+        "inkling-mini": Profile(
+            name="inkling-mini",
+            # reasoning_effort нужен шаблону Inkling, enable_thinking — остальным
+            # (Inkling его игнорирует, Qwen без него включил бы thinking).
+            template_kwargs={"reasoning_effort": 0.0, "enable_thinking": False},
+        ),
     }
 
 

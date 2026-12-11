@@ -1,0 +1,41 @@
+{
+  "status": 200,
+  "elapsed_seconds": 19.85,
+  "response": {
+    "choices": [
+      {
+        "finish_reason": "stop",
+        "index": 0,
+        "message": {
+          "role": "assistant",
+          "content": "The file contained \"mico-probe-host\".",
+          "reasoning_content": "The user asks: \"Stop using tools. In one sentence, what did the file contain?\" We already used the tool and got \"mico-probe-host\". Need answer one sentence. No more tools. Ensure final only one sentence. Could say: The file contained \"mico-probe-host\". That's one sentence. Need be careful: user said stop using tools; final can be normal. Done."
+        }
+      }
+    ],
+    "created": 1797013746,
+    "model": "/home/max/models/inkling-2-mini/Inkling-2-Mini-UD-Q4_K_M.gguf",
+    "system_fingerprint": "b12977-1579b02",
+    "object": "chat.completion",
+    "usage": {
+      "completion_tokens": 105,
+      "prompt_tokens": 103,
+      "total_tokens": 208,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      }
+    },
+    "id": "chatcmpl-O2ibiOfAbpv3QM2rrxNrgwqCTx0cBv5M",
+    "timings": {
+      "cache_n": 0,
+      "prompt_n": 103,
+      "prompt_ms": 7403.894,
+      "prompt_per_token_ms": 71.88246601941748,
+      "prompt_per_second": 13.911598410241963,
+      "predicted_n": 105,
+      "predicted_ms": 12438.973,
+      "predicted_per_token_ms": 119.60550961538462,
+      "predicted_per_second": 8.360818855382997
+    }
+  }
+}

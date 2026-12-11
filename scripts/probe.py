@@ -367,6 +367,30 @@ def main():
         run_chat(out, "chat_thinking_off_alt", api, thinking_alt_body, timeout)
     )
 
+    effort_off_body = chat_body(
+        model,
+        [{
+            "role": "user",
+            "content": "What is 17 * 23? Answer with only the number.",
+        }],
+        max_tokens=1024,
+        extra={"chat_template_kwargs": {"reasoning_effort": 0.0}},
+    )
+    checks.append(run_chat(out, "chat_effort_off", api, effort_off_body, timeout))
+
+    effort_none_body = chat_body(
+        model,
+        [{
+            "role": "user",
+            "content": "What is 17 * 23? Answer with only the number.",
+        }],
+        max_tokens=1024,
+        extra={"chat_template_kwargs": {"reasoning_effort": "none"}},
+    )
+    checks.append(
+        run_chat(out, "chat_effort_none", api, effort_none_body, timeout)
+    )
+
     forced = load_response(out, "chat_tool_forced")
     forced_message = message_of(forced) or {}
     forced_calls = forced_message.get("tool_calls") or []

@@ -1,0 +1,41 @@
+{
+  "status": 200,
+  "elapsed_seconds": 153.84,
+  "response": {
+    "choices": [
+      {
+        "finish_reason": "length",
+        "index": 0,
+        "message": {
+          "role": "assistant",
+          "content": "",
+          "reasoning_content": "The user has pasted a"
+        }
+      }
+    ],
+    "created": 1797013899,
+    "model": "/home/max/models/inkling-2-mini/Inkling-2-Mini-UD-Q4_K_M.gguf",
+    "system_fingerprint": "b12977-1579b02",
+    "object": "chat.completion",
+    "usage": {
+      "completion_tokens": 8,
+      "prompt_tokens": 12016,
+      "total_tokens": 12024,
+      "prompt_tokens_details": {
+        "cached_tokens": 12
+      }
+    },
+    "id": "chatcmpl-TZfJAZna6XYPnCltGnd7UaPu3xSs7CFH",
+    "timings": {
+      "cache_n": 12,
+      "prompt_n": 12004,
+      "prompt_ms": 152736.748,
+      "prompt_per_token_ms": 12.723821059646784,
+      "prompt_per_second": 78.59274311641099,
+      "predicted_n": 8,
+      "predicted_ms": 1070.865,
+      "predicted_per_token_ms": 152.9807142857143,
+      "predicted_per_second": 6.536771675234507
+    }
+  }
+}

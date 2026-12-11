@@ -37,12 +37,22 @@ class TestConfig(unittest.TestCase):
         profiles = default_profiles()
         self.assertEqual(
             set(profiles),
-            {"ornith-35b", "qwen35-9b", "qwen3-coder-30b", "qwen36-35b"},
+            {
+                "ornith-35b",
+                "qwen35-9b",
+                "qwen3-coder-30b",
+                "qwen36-35b",
+                "inkling-mini",
+            },
         )
         self.assertEqual(DEFAULT_PROFILE, "ornith-35b")
         self.assertEqual(profiles["ornith-35b"].context, 16384)
         self.assertEqual(profiles["qwen35-9b"].context, 16384)
         self.assertFalse(profiles["qwen35-9b"].template_kwargs["enable_thinking"])
+        self.assertEqual(
+            profiles["inkling-mini"].template_kwargs,
+            {"reasoning_effort": 0.0, "enable_thinking": False},
+        )
 
     def test_merge_custom_profile(self):
         self.write(

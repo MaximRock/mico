@@ -17,6 +17,18 @@ HSA_OVERRIDE_GFX_VERSION=10.3.0 llama-server \
   --flash-attn auto --jinja --reasoning off --metrics
 ```
 
+С Inkling-2-Mini (профиль `inkling-mini`; с `--n-gpu-layers 99` сервер умирает
+по VRAM — буферы графа на RX 6600 не влезают):
+
+```bash
+HSA_OVERRIDE_GFX_VERSION=10.3.0 llama-server \
+  --model /home/max/models/inkling-2-mini/Inkling-2-Mini-UD-Q4_K_M.gguf \
+  --host 127.0.0.1 --port 8080 \
+  --ctx-size 16384 --parallel 1 --n-gpu-layers 20 \
+  --cpu-moe --cache-type-k q8_0 --cache-type-v q8_0 \
+  --flash-attn auto --jinja --reasoning off --metrics
+```
+
 Разработка:
 
 ```bash

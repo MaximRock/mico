@@ -1,0 +1,41 @@
+{
+  "status": 200,
+  "elapsed_seconds": 2.12,
+  "response": {
+    "choices": [
+      {
+        "finish_reason": "length",
+        "index": 0,
+        "message": {
+          "role": "assistant",
+          "content": "",
+          "reasoning_content": "The user asks to reply with exactly \"OK\". Need final exactly"
+        }
+      }
+    ],
+    "created": 1797013679,
+    "model": "/home/max/models/inkling-2-mini/Inkling-2-Mini-UD-Q4_K_M.gguf",
+    "system_fingerprint": "b12977-1579b02",
+    "object": "chat.completion",
+    "usage": {
+      "completion_tokens": 16,
+      "prompt_tokens": 20,
+      "total_tokens": 36,
+      "prompt_tokens_details": {
+        "cached_tokens": 16
+      }
+    },
+    "id": "chatcmpl-3l2BxxRHkGOTWQj6wOg3Apak222mUWNH",
+    "timings": {
+      "cache_n": 16,
+      "prompt_n": 4,
+      "prompt_ms": 255.153,
+      "prompt_per_token_ms": 63.78825,
+      "prompt_per_second": 15.676868388770659,
+      "predicted_n": 16,
+      "predicted_ms": 1848.538,
+      "predicted_per_token_ms": 123.23586666666667,
+      "predicted_per_second": 8.11452077263221
+    }
+  }
+}

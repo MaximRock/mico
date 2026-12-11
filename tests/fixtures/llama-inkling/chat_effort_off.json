@@ -1,0 +1,41 @@
+{
+  "status": 200,
+  "elapsed_seconds": 6.1,
+  "response": {
+    "choices": [
+      {
+        "finish_reason": "stop",
+        "index": 0,
+        "message": {
+          "role": "assistant",
+          "content": "391",
+          "reasoning_content": "The user wants only the number. Compute 17*23 = 17*20 + 17*3 = 340 + 51 = 391. Need final only number. Ensure no extra text."
+        }
+      }
+    ],
+    "created": 1797013720,
+    "model": "/home/max/models/inkling-2-mini/Inkling-2-Mini-UD-Q4_K_M.gguf",
+    "system_fingerprint": "b12977-1579b02",
+    "object": "chat.completion",
+    "usage": {
+      "completion_tokens": 50,
+      "prompt_tokens": 27,
+      "total_tokens": 77,
+      "prompt_tokens_details": {
+        "cached_tokens": 23
+      }
+    },
+    "id": "chatcmpl-xOOw2ZlR49GkypWmttxpGOMpdTpsq7cM",
+    "timings": {
+      "cache_n": 23,
+      "prompt_n": 4,
+      "prompt_ms": 235.216,
+      "prompt_per_token_ms": 58.804,
+      "prompt_per_second": 17.00564587443031,
+      "predicted_n": 50,
+      "predicted_ms": 5864.519,
+      "predicted_per_token_ms": 119.6840612244898,
+      "predicted_per_second": 8.355331443209579
+    }
+  }
+}
