@@ -7,6 +7,7 @@ import re
 import subprocess
 import tempfile
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
@@ -14,12 +15,17 @@ from .commands import CommandError, run_readonly
 from .config import AgentSettings, SSHSettings
 from .context import estimate_tokens, truncate_output
 from .ssh import (
+    INFO_SECTIONS,
+    TIMEOUT_MAX,
+    TIMEOUT_MIN,
     SSH_OUTPUT_LIMIT,
     SSHError,
     collect_info,
+    effective_timeout,
     format_result,
     read_remote,
     run_remote,
+    run_script,
     write_remote,
 )
 from .web import PAGE_TEXT_LIMIT, SEARCH_LIMIT, WebError, fetch_page, format_results, search_web
@@ -32,6 +38,9 @@ MAX_DEPTH = 3
 BASH_TIMEOUT = 60
 BASH_OUTPUT_LIMIT = 6000
 SCHEMA_BUDGET = 4000
+PLAN_TITLE_LIMIT = 120
+PLAN_CONTENT_LIMIT = 32 * 1024
+PLAN_SLUG_LIMIT = 60
 DANGEROUS = ("rm -rf", "sudo ", "dd if=", "mkfs", "curl ", "wget ")
 SKIP_DIRS = {".git", "__pycache__", ".direnv", ".venv", "node_modules"}
 
@@ -47,8 +56,10 @@ class ToolContext:
     mode: str = "build"
     web: bool = True
     confirm_remote: Callable[[str], bool] | None = None
+    confirm_ssh: Callable[[str], bool] | None = None
     agents: AgentSettings = AgentSettings()
     ssh: SSHSettings = SSHSettings()
+    plan_dir: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -86,8 +97,28 @@ def _resolve_path(context: ToolContext, raw: object) -> Path:
     return resolved
 
 
+def _inside(path: Path, root: Path) -> bool:
+    return path == root or root in path.parents
+
+
+def _resolve_read_path(context: ToolContext, raw: object) -> Path:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ToolError("path должен быть непустой строкой")
+    candidate = Path(raw.strip()).expanduser()
+    if not candidate.is_absolute():
+        candidate = context.workspace / candidate
+    resolved = candidate.resolve()
+    if _inside(resolved, context.workspace):
+        return resolved
+    if context.plan_dir is not None:
+        plan_root = context.plan_dir.expanduser().resolve()
+        if _inside(resolved, plan_root):
+            return resolved
+    raise ToolError(f"Путь вне рабочей папки и папки планов: {raw}")
+
+
 def _read_file(args: dict, context: ToolContext) -> str:
-    path = _resolve_path(context, args.get("path"))
+    path = _resolve_read_path(context, args.get("path"))
     start = _as_int(args.get("start"), "start", 1)
     if start is None:
         start = 1
@@ -321,6 +352,72 @@ def _write_file(args: dict, context: ToolContext) -> str:
     return f"Записано: {relative} ({lines} строк, {size} байт)\n{diff}"
 
 
+def _plan_slug(title: str) -> str:
+    slug = re.sub(r"[^\w]+", "-", title.lower(), flags=re.UNICODE)
+    slug = slug.strip("-_")[:PLAN_SLUG_LIMIT].strip("-_")
+    return slug or "plan"
+
+
+def _write_plan(args: dict, context: ToolContext) -> str:
+    if context.mode != "plan":
+        raise ToolError("write_plan доступен только в plan.")
+    if context.plan_dir is None:
+        raise ToolError("папка планов не настроена.")
+    title = args.get("title")
+    if not isinstance(title, str) or not title.strip():
+        raise ToolError("title должен быть непустой строкой")
+    title = title.strip()
+    if len(title) > PLAN_TITLE_LIMIT:
+        raise ToolError(
+            f"title слишком длинный: {len(title)} > {PLAN_TITLE_LIMIT} символов"
+        )
+    content = args.get("content")
+    if not isinstance(content, str):
+        raise ToolError("content должен быть строкой")
+    if not content.strip():
+        raise ToolError("content не должен быть пустым")
+    if "\x00" in content:
+        raise ToolError("content содержит недопустимый символ")
+    size = len(content.encode("utf-8"))
+    if size > PLAN_CONTENT_LIMIT:
+        raise ToolError(
+            f"content слишком длинный: {size} > {PLAN_CONTENT_LIMIT} байт"
+        )
+    payload = content if content.endswith("\n") else content + "\n"
+    plan_dir = context.plan_dir.expanduser()
+    try:
+        plan_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        plan_dir.chmod(0o700)
+    except OSError as error:
+        raise ToolError(f"не могу создать папку планов: {error}") from error
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    slug = _plan_slug(title)
+    for index in range(100):
+        suffix = "" if index == 0 else f"-{index + 1}"
+        path = plan_dir / f"{stamp}-{slug}{suffix}.md"
+        try:
+            descriptor = os.open(
+                path,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                0o600,
+            )
+        except FileExistsError:
+            continue
+        except OSError as error:
+            raise ToolError(f"не могу создать план: {error}") from error
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+        except OSError as error:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+            raise ToolError(f"не могу записать план: {error}") from error
+        return f"План сохранён: {path}"
+    raise ToolError("не могу подобрать имя файла плана")
+
+
 def _bash(args: dict, context: ToolContext) -> str:
     command = args.get("command")
     if not isinstance(command, str) or not command.strip():
@@ -329,7 +426,9 @@ def _bash(args: dict, context: ToolContext) -> str:
         try:
             result = run_readonly(command, context.workspace, BASH_TIMEOUT)
         except CommandError as error:
-            raise ToolError(f"plan: {error}") from error
+            raise ToolError(
+                f"plan: {error}. Это plan: для изменений переключите /mode build."
+            ) from error
         output = result.stdout + result.stderr
         return (
             f"код: {result.returncode}\n"
@@ -390,18 +489,41 @@ def _fetch_url(args: dict, context: ToolContext) -> str:
         raise ToolError(str(error)) from error
 
 
+def _ssh_timeout(args: dict) -> int | None:
+    if args.get("timeout") is None:
+        return None
+    value = _as_int(args.get("timeout"), "timeout")
+    if value is None or not TIMEOUT_MIN <= value <= TIMEOUT_MAX:
+        raise ToolError(
+            f"timeout должен быть от {TIMEOUT_MIN} до {TIMEOUT_MAX} секунд"
+        )
+    return value
+
+
+def _require_confirm_ssh(context: ToolContext) -> Callable[[str], bool]:
+    if context.confirm_ssh is None:
+        raise ToolError(
+            "SSH-подтверждение недоступно в режиме -p: "
+            "запустите REPL без -p и повторите команду там"
+        )
+    return context.confirm_ssh
+
+
 def _ssh(args: dict, context: ToolContext) -> str:
     if not context.ssh.enabled:
         raise ToolError("SSH отключён (--no-ssh).")
     action = args.get("action")
-    if action not in {"info", "read", "run", "write"}:
-        raise ToolError("action должен быть info, read, run или write")
+    if action not in {"info", "read", "run", "write", "script"}:
+        raise ToolError("action должен быть info, read, run, write или script")
     host = args.get("host")
     if not isinstance(host, str) or not host.strip():
         raise ToolError("host должен быть непустой строкой")
     try:
         if action == "info":
-            return format_result(collect_info(context.ssh, host))
+            section = args.get("section", "base")
+            if not isinstance(section, str):
+                raise ToolError("section должен быть строкой")
+            return format_result(collect_info(context.ssh, host, section))
         if action == "read":
             path = args.get("path")
             if not isinstance(path, str) or not path.strip():
@@ -412,28 +534,50 @@ def _ssh(args: dict, context: ToolContext) -> str:
             command = args.get("command")
             if not isinstance(command, str) or not command.strip():
                 raise ToolError("для run нужен command")
+            timeout = _ssh_timeout(args)
             if context.mode != "plan":
-                prompt = f"Выполнить на {host}: {command}?"
-                if context.confirm_remote is None or not context.confirm_remote(
-                    prompt
-                ):
+                confirm = _require_confirm_ssh(context)
+                wait = effective_timeout(context.ssh, timeout)
+                prompt = f"Выполнить на {host} (timeout: {wait:g} с): {command}?"
+                if not confirm(prompt):
                     raise ToolError("отказ пользователя: команда отменена")
-            result = run_remote(context.ssh, host, command, context.mode)
+            result = run_remote(
+                context.ssh, host, command, context.mode, timeout=timeout
+            )
+            return format_result(result)
+        if action == "script":
+            if context.mode != "build":
+                raise ToolError(
+                    "ssh script доступен только в build. "
+                    "Это plan: переключите /mode build."
+                )
+            script = args.get("script")
+            if not isinstance(script, str) or not script.strip():
+                raise ToolError("для script нужен script")
+            timeout = _ssh_timeout(args)
+            confirm = _require_confirm_ssh(context)
+            result = run_script(
+                context.ssh, host, script, confirm, timeout=timeout
+            )
             return format_result(result)
         if context.mode != "build":
-            raise ToolError("ssh write доступен только в build.")
+            raise ToolError(
+                "ssh write доступен только в build. "
+                "Это plan: переключите /mode build."
+            )
         path = args.get("path")
         if not isinstance(path, str) or not path.strip():
             raise ToolError("для write нужен path")
         content = args.get("content")
         if not isinstance(content, str):
             raise ToolError("для write нужен content")
+        confirm = _require_confirm_ssh(context)
         return write_remote(
             context.ssh,
             host,
             path,
             content,
-            context.confirm_remote,
+            confirm,
         )
     except SSHError as error:
         raise ToolError(f"ssh: {error}") from error
@@ -442,12 +586,12 @@ def _ssh(args: dict, context: ToolContext) -> str:
 def ssh_tool(mode: str) -> Tool:
     actions = ["info", "read", "run"]
     if mode != "plan":
-        actions.append("write")
+        actions.extend(["write", "script"])
     return Tool(
         name="ssh",
         description=(
-            "Inspect or manage a host from ssh.hosts. Actions: info, read, "
-            "run, write (build only)."
+            "Inspect or manage a host from ssh.hosts. Actions: info (sections), "
+            "read, run, write (build only), script (build only)."
         ),
         parameters={
             "type": "object",
@@ -461,9 +605,20 @@ def ssh_tool(mode: str) -> Tool:
                     "type": "string",
                     "description": "Host name from ssh.hosts in the config.",
                 },
+                "section": {
+                    "type": "string",
+                    "enum": list(INFO_SECTIONS),
+                    "description": (
+                        "Info section, default base. Use network, security, "
+                        "packages, services, app or logs for a full survey."
+                    ),
+                },
                 "path": {
                     "type": "string",
-                    "description": "Absolute remote path inside roots (read/write).",
+                    "description": (
+                        "Absolute remote path inside read_roots (read) or "
+                        "write_roots (write) of the host."
+                    ),
                 },
                 "command": {
                     "type": "string",
@@ -472,6 +627,20 @@ def ssh_tool(mode: str) -> Tool:
                 "content": {
                     "type": "string",
                     "description": "Full new file content (write).",
+                },
+                "script": {
+                    "type": "string",
+                    "description": (
+                        "Whole shell script to run (script, build only, "
+                        "up to 20 KB). The user sees it all before confirming."
+                    ),
+                },
+                "timeout": {
+                    "type": "integer",
+                    "description": (
+                        "Timeout in seconds, 1-900 (run/script). "
+                        "Default is command_timeout from the config."
+                    ),
                 },
             },
             "required": ["action", "host"],
@@ -582,6 +751,32 @@ def default_tools(
             mutates=True,
         ),
     }
+    if mode == "plan":
+        tools["write_plan"] = Tool(
+            name="write_plan",
+            description=(
+                "Save a plan to the mico plans folder so it survives context "
+                "trimming. Plan mode only."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "title": {
+                        "type": "string",
+                        "description": "Short plan title, up to 120 characters.",
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "Full plan text in Markdown, up to 32 KB.",
+                    },
+                },
+                "required": ["title", "content"],
+            },
+            handler=_write_plan,
+            group="core",
+            plan_allowed=True,
+            mutates=True,
+        )
     if web:
         tools.update(
             {
@@ -704,10 +899,12 @@ def system_prompt(
     if mode == "plan":
         mode_rule = (
             "Ты в режиме plan: объясняй, показывай и составляй план решения. "
-            "Можно читать файлы и запускать только read-only команды через bash "
-            "(uname, ls, cat внутри проекта, git status). "
-            "Не создавай и не изменяй файлы и не запускай опасные команды: "
+            "Можно читать файлы, запускать только read-only команды через bash "
+            "(uname, ls, cat внутри проекта, git status) и сохранять план через "
+            "write_plan. write_plan пишет только в папку планов mico. "
+            "Другие файлы не создавай и не изменяй и не запускай опасные команды: "
             "для этого нужно переключиться в режим build командой /mode build. "
+            "Если составляешь план, сохрани его через write_plan, чтобы он не потерялся. "
             "Сначала разбор и план, полное готовое решение — только по явной просьбе. "
             "Учебные и теоретические вопросы решай сразу, без чтения файлов проекта. "
         )
@@ -730,12 +927,24 @@ def system_prompt(
     ssh_rule = ""
     if ssh and mode == "plan":
         ssh_rule = (
-            "SSH доступен через инструмент ssh: info, read и run только "
-            "read-only команды внутри roots хоста. Запись в plan запрещена. "
+            "SSH доступен через инструмент ssh: info по секциям base, system, "
+            "packages, services, network, security, web, containers, app, logs; "
+            "read и run — только read-only команды внутри read_roots хоста. "
+            "Для полной разведки вызывай info с нужной секцией. "
+            "Запись в plan запрещена. "
+            "host — имя из ssh.hosts, а не user@host. "
+            "Секреты не читай и не печатай. "
         )
     elif ssh:
         ssh_rule = (
-            "SSH доступен через инструмент ssh: info, read, run и write. "
+            "SSH доступен через инструмент ssh: info по секциям base, system, "
+            "packages, services, network, security, web, containers, app, logs; "
+            "read — внутри read_roots, write — внутри write_roots хоста. "
+            "Секретные файлы (ключи, БД x-ui, /etc/shadow) недоступны: "
+            "не читай их и не печатай секреты в ответе. "
+            "host — имя из ssh.hosts, а не user@host. "
+            "Установку программ делай через script с timeout до 900 секунд. "
+            "Изменения на сервере — только в build. "
             "Запись на удалённый хост требует подтверждения. "
         )
     return (
@@ -753,8 +962,8 @@ def system_prompt(
         "Если точный путь неизвестен, найди его через list_files или grep; "
         "если путь всё ещё неоднозначен, спроси пользователя. "
         "Отвечай по-русски, коротко и по делу. "
-        f"Рабочая папка: {workspace}. Читай файлы только через инструменты, "
-        "пути должны быть внутри рабочей папки. "
+        f"Рабочая папка: {workspace}. Читай файлы только через инструменты; "
+        "пути — внутри рабочей папки или папки планов mico. "
         "Если инструмент обрезал файл — скажи об этом. "
         "Когда ответ готов, дай финальный ответ без вызовов инструментов."
     )

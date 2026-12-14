@@ -296,6 +296,57 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(host.port, 2222)
         self.assertEqual(host.identity, "~/.ssh/id_ed25519")
         self.assertEqual(host.roots, ("/etc/nixos", "/home/max"))
+        self.assertIsNone(host.read_roots)
+        self.assertIsNone(host.write_roots)
+        self.assertEqual(host.effective_read_roots, host.roots)
+        self.assertEqual(host.effective_write_roots, host.roots)
+
+    def test_config_ssh_read_write_roots(self):
+        self.write(
+            {
+                "ssh": {
+                    "enabled": True,
+                    "hosts": {
+                        "server1": {
+                            "target": "root@10.0.0.1",
+                            "roots": ["/etc"],
+                            "read_roots": ["/etc", "/var/log", "/tmp"],
+                            "write_roots": ["/tmp", "/etc/x-ui"],
+                        }
+                    },
+                }
+            }
+        )
+        host = load_config(self.path).ssh.hosts["server1"]
+        self.assertEqual(host.read_roots, ("/etc", "/var/log", "/tmp"))
+        self.assertEqual(host.write_roots, ("/tmp", "/etc/x-ui"))
+        self.assertEqual(host.effective_read_roots, host.read_roots)
+        self.assertEqual(host.effective_write_roots, host.write_roots)
+
+    def test_config_ssh_empty_write_roots_means_no_writes(self):
+        self.write(
+            {
+                "ssh": {
+                    "hosts": {
+                        "server1": {
+                            "target": "host",
+                            "roots": ["/etc"],
+                            "write_roots": [],
+                        }
+                    }
+                }
+            }
+        )
+        host = load_config(self.path).ssh.hosts["server1"]
+        self.assertEqual(host.write_roots, ())
+        self.assertEqual(host.effective_write_roots, ())
+
+    def test_ssh_invalid_read_root(self):
+        self.write(
+            {"ssh": {"hosts": {"server1": {"target": "host", "read_roots": ["rel"]}}}}
+        )
+        with self.assertRaisesRegex(ConfigError, "абсолютным"):
+            load_config(self.path)
 
     def test_ssh_invalid_root(self):
         self.write(

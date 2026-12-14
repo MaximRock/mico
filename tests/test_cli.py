@@ -507,9 +507,9 @@ class TestReplCommands(unittest.TestCase):
             )
 
             self.assertEqual(result, 0)
-            self.assertIn("Инструменты (6)", output)
+            self.assertIn("Инструменты (7)", output)
             self.assertIn(
-                "core: bash, grep, list_files, read_file", output
+                "core: bash, grep, list_files, read_file, write_plan", output
             )
             self.assertNotIn("write_file", output)
 
@@ -551,7 +551,7 @@ class TestReplCommands(unittest.TestCase):
 
             self.assertEqual(result, 0)
             self.assertIn("Ошибка: бюджет схем", ui.err_stream.getvalue())
-            self.assertIn("Инструменты (6)", output)
+            self.assertIn("Инструменты (7)", output)
 
     def test_rename_active_session_and_exit_hint_shows_name(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -1332,6 +1332,7 @@ class TestReplCommands(unittest.TestCase):
                     "list_files",
                     "read_file",
                     "web_search",
+                    "write_plan",
                 ],
             )
             self.assertIn("режиме plan", seen[0][2])

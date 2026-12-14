@@ -31,7 +31,7 @@ _ALLOWED_TOP_LEVEL = {
 }
 _AGENT_FIELDS = {"enabled", "max_bytes"}
 _SSH_FIELDS = {"enabled", "hosts", "connect_timeout", "command_timeout"}
-_SSH_HOST_FIELDS = {"target", "port", "identity", "roots"}
+_SSH_HOST_FIELDS = {"target", "port", "identity", "roots", "read_roots", "write_roots"}
 _MCP_FIELDS = {
     "type",
     "command",
@@ -76,6 +76,16 @@ class SSHHost:
     port: int = 22
     identity: str | None = None
     roots: tuple[str, ...] = ()
+    read_roots: tuple[str, ...] | None = None
+    write_roots: tuple[str, ...] | None = None
+
+    @property
+    def effective_read_roots(self) -> tuple[str, ...]:
+        return self.roots if self.read_roots is None else self.read_roots
+
+    @property
+    def effective_write_roots(self) -> tuple[str, ...]:
+        return self.roots if self.write_roots is None else self.write_roots
 
 
 @dataclass(frozen=True)
@@ -255,7 +265,24 @@ def _ssh_host_from_dict(raw: object, label: str) -> SSHHost:
     if identity_raw is not None:
         identity = _checked_string(identity_raw, f"{label}.identity")
     roots = _checked_roots(raw.get("roots", []), f"{label}.roots")
-    return SSHHost(target=target, port=port, identity=identity, roots=roots)
+    read_roots = (
+        _checked_roots(raw["read_roots"], f"{label}.read_roots")
+        if "read_roots" in raw
+        else None
+    )
+    write_roots = (
+        _checked_roots(raw["write_roots"], f"{label}.write_roots")
+        if "write_roots" in raw
+        else None
+    )
+    return SSHHost(
+        target=target,
+        port=port,
+        identity=identity,
+        roots=roots,
+        read_roots=read_roots,
+        write_roots=write_roots,
+    )
 
 
 def _ssh_from_dict(raw: object, label: str) -> SSHSettings:

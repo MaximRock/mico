@@ -28,6 +28,7 @@ from .config import (
     select_ssh,
     select_theme,
     select_web,
+    state_dir,
 )
 from .context import estimate_messages, estimate_tokens
 from .llm import LLMError, resolve_model
@@ -148,7 +149,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--yes-remote",
         action="store_true",
-        help="подтверждать SSH и MCP без запроса",
+        help="подтверждать MCP без запроса (SSH всегда спрашивает y/N)",
     )
     parser.add_argument(
         "--verbose", action="store_true", help="показывать настройки и токены"
@@ -1121,10 +1122,16 @@ def main(argv: list[str] | None = None) -> int:
     if args.prompt is not None:
         ui.app_header(header_model)
         confirm = _confirm_fixed(args.yes, ui)
+        # --yes-remote подтверждает только MCP. Для SSH в -p интерактива
+        # нет: confirm_ssh=None, и инструмент объясняет про REPL.
         confirm_remote = _confirm_fixed(args.yes_remote, ui)
+        confirm_ssh = None
     else:
 
         def confirm(prompt: str) -> bool:
+            return _confirm_interactive(prompt, ui)
+
+        def confirm_ssh(prompt: str) -> bool:
             return _confirm_interactive(prompt, ui)
 
         if args.yes_remote:
@@ -1140,8 +1147,10 @@ def main(argv: list[str] | None = None) -> int:
         mode=mode,
         web=web,
         confirm_remote=confirm_remote,
+        confirm_ssh=confirm_ssh,
         agents=replace(config.agents, enabled=agents),
         ssh=ssh_settings,
+        plan_dir=state_dir() / "plans",
     )
     if args.prompt is not None:
         try:

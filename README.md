@@ -78,7 +78,7 @@ nix profile install github:MaximRock/mico
 - `--ssh` / `--no-ssh` — включить SSH-инструмент (по умолчанию выключен).
 - `--mcp` / `--no-mcp` — включить MCP-инструменты (по умолчанию выключены).
 - `--force-mcp` — оставить MCP, если их схемы больше 25% бюджета входа.
-- `--yes-remote` — подтверждать удалённые команды и запись по SSH/MCP без запроса.
+- `--yes-remote` — подтверждать MCP-вызовы без запроса; на SSH не влияет, SSH всегда спрашивает `y/N`.
 - `--color auto|always|never` — режим цвета (по умолчанию `auto`).
 - `--width N` — ширина рамки, если терминал сообщает её неверно.
 - `--no-timestamps` — не показывать время сообщений.
@@ -121,8 +121,9 @@ nix profile install github:MaximRock/mico
 
 - `plan` (по умолчанию) — агент объясняет, показывает файлы и составляет
   план. Доступны `read_file`, `list_files`, `grep`, `bash` (только
-  read-only команды), сетевые инструменты и SSH в режиме чтения: писать
-  файлы и менять удалённый сервер нельзя.
+  read-only команды), `write_plan`, сетевые инструменты и SSH в режиме
+  чтения: `write_plan` пишет только в папку планов mico, другие файлы
+  писать и менять удалённый сервер нельзя.
 - `build` — агент выполняет план: доступны все инструменты, локальная
   запись, `bash` и SSH-запись спрашивают подтверждение.
 
@@ -155,7 +156,9 @@ nix profile install github:MaximRock/mico
         "target": "user@example.org",
         "port": 22,
         "identity": "~/.ssh/id_ed25519",
-        "roots": ["/etc/nixos", "/var/log"]
+        "roots": ["/etc/nixos", "/var/log"],
+        "read_roots": ["/etc/nixos", "/var/log"],
+        "write_roots": ["/tmp"]
       }
     }
   },
@@ -194,6 +197,8 @@ nix profile install github:MaximRock/mico
 - `list_files(path, depth)` — список файлов, глубина до 3.
 - `grep(pattern, path, include)` — поиск через `rg`, запасной вариант на Python.
 - `write_file(path, content)` — diff + подтверждение + атомарная запись.
+- `write_plan(title, content)` — сохранить план в папку планов mico;
+  доступен только в `plan`, пишет только туда.
 - `bash(command)` — подтверждение, таймаут 60 с, обрезанный вывод.
 - `web_search(query, limit)` — поиск в интернете без API-ключей.
 - `fetch_url(url)` — загрузка страницы и извлечение текста.
@@ -203,7 +208,10 @@ nix profile install github:MaximRock/mico
 В режиме `plan` `write_file`, SSH-запись и MCP-инструменты без
 `read_only` скрыты, а `bash` и SSH-`run` разрешают только read-only
 команды: модель физически не может записать файл или запустить опасную
-команду. Сетевые инструменты отключаются флагом `--no-web`, переменной
+команду. Вместо `write_file` в `plan` есть `write_plan` — он пишет только
+в `state_dir()/plans` (обычно `~/.local/state/mico/plans`), поэтому план
+переживает `/new` и обрезку контекста: перечитать его можно через
+`read_file` в любом режиме. Сетевые инструменты отключаются флагом `--no-web`, переменной
 `MICO_WEB=0` или `"web": false` в конфиге.
 
 ## Интернет
@@ -234,27 +242,35 @@ JSON/XML как есть; PDF и картинки отклоняются).
 
 SSH выключен по умолчанию. Включить: `--ssh`, `MICO_SSH=1` или
 `"ssh": {"enabled": true}` в конфиге. Хосты задаются в `ssh.hosts`:
-`target` (`user@host`), `port`, необязательный `identity` и список
-абсолютных `roots`.
+`target` (`user@host`), `port`, необязательный `identity` и списки
+абсолютных `read_roots`/`write_roots` (старый `roots` — запасной для обоих).
 
 Инструмент `ssh` умеет:
 
-- `info` — фиксированный отчёт: hostname, `uname`, `/etc/os-release`,
-  uptime, память, диски, упавшие units, `nixos-version`, генерации, порты;
-- `read` — прочитать файл внутри `roots`;
+- `info` — фиксированный отчёт по секциям: `base`, `system`, `packages`,
+  `services`, `network`, `security`, `web`, `containers`, `app`, `logs`.
+  Без `section` — `base`: hostname, `uname`, `/etc/os-release`, uptime,
+  память, диски, упавшие units, `nixos-version`, генерации, порты;
+- `read` — прочитать файл внутри `read_roots`;
 - `run` — в `plan` только read-only команда по белому списку, в `build`
   любая команда после подтверждения;
-- `write` — только в `build`: показать diff, спросить подтверждение,
-  записать через временный файл рядом с целевым и `mv`.
+- `write` — только в `build` и внутри `write_roots`: показать diff,
+  спросить подтверждение, записать через временный файл рядом и `mv`;
+- `script` — только в `build`: показать хост, таймаут, метки риска и весь
+  скрипт (до 20 КБ), спросить подтверждение и выполнить на сервере.
+  `run`/`script` принимают `timeout` 1–900 с.
 
-`roots` — не песочница, а ограничитель путей для `read`/`write`. Команда
+Секретные файлы (ключи, `/etc/shadow`, БД x-ui и подобные) mico через
+`read`/`write` и `run` в `plan` не читает. `read_roots`/`write_roots` —
+не песочница, а ограничитель путей. Команда
 `run` в `build` выполняется от вашего пользователя на сервере. `sudo`
 работает только без запроса пароля (`sudo -n`), интерактивного TTY нет.
 `BatchMode=yes` означает только ключи/agent, без пароля; при первом
 подключении добавьте хост в `known_hosts` вручную, потому что
 `StrictHostKeyChecking=yes` не спрашивает подтверждение.
 
-Подтверждение удалённых действий отключено только флагом `--yes-remote`;
+SSH-изменения всегда спрашивают `y/N` в REPL; в `-p` они запрещены
+(запустите REPL без `-p`). `--yes-remote` подтверждает только MCP,
 локальный `--yes` на SSH не влияет.
 
 ## MCP

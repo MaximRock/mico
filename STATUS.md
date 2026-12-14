@@ -2,17 +2,56 @@
 
 ## Сейчас
 
-- Этап: расширение 0.3 — этап 11 закрыт; версия 0.3.0, документация и финальная проверка
+- Этап: расширение 0.4 — SSH: все 5 этапов закрыты; сервер hardening + 3x-ui работают, дальше — обкатка в REPL
 - Модель: Inkling-2-Mini UD-Q4_K_M (профиль `inkling-mini`; дефолт — в пользовательском конфиге, кодовый `DEFAULT_PROFILE` пока `ornith-35b`)
 - Сервер: запущен с Inkling, `http://127.0.0.1:8080`, `/health` — ok, `n_ctx=16384`, `--n-gpu-layers 20 --cpu-moe`
-- Последняя проверка: 520 тестов; `nix build` (mico 0.3.0) — OK; smoke на Inkling 6/6 дважды; Ornith baseline в тот же день — 5/6
-- Следующее действие: обкатка Inkling на реальных задачах; откат — сервер с Ornith и `--profile ornith-35b`; этап 10 (`mico-nixos`) отложен и делается только если `rime` не заработает
-- План расширения: `docs/roadmap.md` (локально, `docs/` вне git)
+- Последняя проверка: 572 теста — OK; сервер `server`: ключ-only SSH, UFW (только 22), fail2ban, 3x-ui на SQLite с TLS на 127.0.0.1, туннель — 200, снаружи недоступна, после ребута всё поднялось; `nix build` по-прежнему блокирует сеть (TLS IPv6)
+- Следующее действие: обкатка в REPL (модель + `plan`/`build` на живом сервере); при рабочем интернете — `nix build`
+- Решения 0.4: `plan` — только чтение и фиксированные отчёты; `build` — всегда `y/N`; `--yes-remote` — только MCP; отдельный ключ `~/.ssh/mico_server`
+- План расширения: `docs/ssh-plan.md` (локально, `docs/` вне git); общий план — `docs/roadmap.md`
 - Итог P5: 38 тестов, smoke 6/6, сравнение 5/5, `nix build` и `nix run` работают
 - Доработки: сжатие результатов, UTF-8, IUTF8, короткая история, полный файл; 71 тест
 - Тема: 127 тестов, `nix build`, PTY-проверки ввода и обновлённый `docs/themes.md`
 - graft MCP: `opencode.json` + `AGENTS.md`, индекс `graft/` (21 файл, 352 узла), `graft build --check` — OK
 - Обновлять: в конце каждого этапа и после крупных шагов
+
+## Расширение 0.4 — SSH: разведка, безопасность, установка
+
+План: `docs/ssh-plan.md`. Решения: `plan` — только чтение и фиксированные
+отчёты; `build` — всегда `y/N`; `--yes-remote` — только MCP; отдельный
+ключ `~/.ssh/mico_server`.
+
+- [x] План разбит на 5 этапов и записан в `docs/ssh-plan.md`
+- [x] Этапы и решения отражены в `STATUS.md`
+- [x] Этап 1: `ssh info` по секциям `base`/`system`/`packages`/`services`/
+      `network`/`security`/`web`/`containers`/`app`/`logs`; подсказки
+      «переключите `/mode build`» и «укажи имя из `ssh.hosts`»; 526 тестов,
+      живой прогон 10 секций на `server` — code 0
+- [x] Этап 2: `write_plan` только в `plan` (вместо `write_file`, не восьмой
+      инструмент), папка планов `state_dir()/plans`, чтение плана через
+      `read_file`; 537 тестов, живой `plan` — файл сохранён (0600, папка 0700)
+      и прочитан, `nix build --offline` — OK
+- [x] Этап 3: `read_roots`/`write_roots` (fallback — старый `roots`),
+      deny-list секретов в `read`/`write`/`run` в `plan`, отдельный ключ
+      `~/.ssh/mico_server` с `restrict` на сервере (старый ключ пока
+      оставлен, бэкап `authorized_keys.bak-20261214`) и
+      `IdentitiesOnly=yes`; 549 тестов, живая проверка на `server` — OK;
+      `nix build` — блокер сети (TLS к substituters), не кода
+- [x] Этап 4: `ssh script` (лимит 20 КБ, весь скрипт в подтверждении,
+      серверный `timeout` + `trap EXIT`), `timeout` 1–900 с для
+      `run`/`script`, `confirm_ssh` отдельно (`--yes-remote` — только MCP),
+      `-p` с понятным отказом про REPL; 572 теста, живой `script` — OK
+- [x] Этап 5: промпт (info секциями, только `build`, `script`, секреты не
+      печатать, host из конфига), `docs/ssh.md`, README, PLAN (таблица
+      действий ssh); сервер: ключ-only (`PermitRootLogin
+      prohibit-password`), UFW только SSH, fail2ban, 3x-ui на SQLite,
+      случайные порт/path/данные, самоподписанный TLS на 127.0.0.1,
+      туннель личным ключом — 200, снаружи недоступна, после ребута
+      поднялась. Снапшот провайдера не взят (нет доступа к панели;
+      бэкапы конфигов — `/root/mico-backups-20261214/`)
+- [ ] Проверка: тесты без сети — OK; `nix build` — блокер сети;
+      живое `info`/`read`/`run`/`script` — OK через API mico (не REPL
+      с моделью); установка 3x-ui и ребут — OK
 
 ## Этап 0.5 — разведка
 
@@ -756,3 +795,9 @@ Bing отдаёт пустую или отравленную выдачу, DDG �
 | 08-12 | 0.3 | этап 9 расширения: `mcp/mico_project.py` (`project_map`, `find_todos`, `git_summary`, `recent_files`) и `mcp/mico_notes.py` (`note_add`/`note_search`/`note_list`, `.mico/notes.jsonl`), sandbox и защита от симлинков, команды `mico-mcp-project`/`mico-mcp-notes`, 21 новый тест, живое подключение; 519 тестов, `nix build --offline` — OK | этап 10: опциональный mico-nixos |
 | 10-12 | 0.3 | этап 11: хост `server` в конфиг mico, живая SSH-проверка (`info`/`read`/`run`/`write`, запрет вне `roots`), `docs/agents.md`, обновлены `PLAN.md` и README, версия 0.3.0; 519 тестов, `nix build --offline` — OK; smoke 6/6 после запуска llama-server | обкатка на живой модели; этап 10 — только если `rime` не заработает |
 | 11-12 | — | модель Inkling-2-Mini UD-Q4_K_M: файл из `Mainline_Support` (16,6 ГБ), сервер ngl=20 (99 — OOM), probe с `reasoning_effort` в `tests/fixtures/llama-inkling`, ~8,3 ток/с; профиль `inkling-mini` в коде, `llm.chat()` срезает reasoning, smoke 6/6 дважды при `temperature 0.3`, Ornith baseline 5/6; 520 тестов, `nix build` — OK; дефолт в пользовательском конфиге — `inkling-mini` | обкатка Inkling на реальных задачах |
+| 13-12 | 0.4 | план SSH-расширения: 5 этапов, решения (plan — только чтение, build — всегда `y/N`, отдельный ключ), `docs/ssh-plan.md` и чек-боксы в `STATUS.md`; код не менялся | этап 1: секции `ssh info` |
+| 13-12 | 0.4 | этап 1: `INFO_SECTIONS` (10 секций), `section` в `ssh info`, подсказки `/mode build` и «имя из `ssh.hosts`», промпт; 526 тестов, живой прогон всех секций на `server` — code 0 | этап 2: `write_plan` |
+| 13-12 | 0.4 | этап 2: `write_plan` только в `plan` (вместо `write_file`), папка `state_dir()/plans`, файлы `0600`/папка `0700`, `read_file` читает планы в обоих режимах, лимиты 120 символов и 32 КБ; 537 тестов, живой `plan` — файл сохранён и прочитан, `nix build --offline` — OK | этап 3: `read_roots`/`write_roots` и секреты |
+| 14-12 | 0.4 | этап 3: `read_roots`/`write_roots` с fallback на `roots`, `SECRET_PATTERNS` (16 шаблонов) в `read`/`write`/`run` в `plan`, `IdentitiesOnly=yes`, ключ `~/.ssh/mico_server` с `restrict` на `server` (бэкап, старый ключ оставлен), конфиг обновлён; 549 тестов, живая проверка — OK; `nix build` заблокирован сетью (TLS IPv6 к substituters) | этап 4: `ssh script` и таймауты |
+| 14-12 | 0.4 | этап 4: `ssh script` до 20 КБ (весь скрипт + хост + таймаут + метки риска в `y/N`, серверный `timeout` и `trap EXIT`), `timeout` 1–900 с у `run`/`script`, `confirm_ssh` отдельно от MCP (`--yes-remote` только MCP, `-p` объясняет про REPL); 572 теста, живой скрипт/таймаут/отказ — OK | этап 5: промпт и боевой сервер |
+| 14-12 | 0.4 | этап 5: промпт и документация; сервер: бэкапы в `/root/mico-backups-20261214/` (снапшота провайдера нет — нет доступа к панели), вход только по ключу, UFW (22), fail2ban, 3x-ui на SQLite неинтерактивно через `ssh script` (случайные порт/path/логин/пароль на сервере), самоподписанный TLS + слушает 127.0.0.1, туннель личным ключом — 200, снаружи недоступна, после ребута активна; данные панели не печатались (файл `/etc/x-ui/install-result.env`) | обкатка в REPL; `nix build` при рабочем интернете |

@@ -71,11 +71,27 @@ class TestTools(unittest.TestCase):
         plan = default_tools("plan")
         self.assertEqual(
             set(plan),
-            {"read_file", "list_files", "grep", "bash", "web_search", "fetch_url"},
+            {
+                "read_file",
+                "list_files",
+                "grep",
+                "bash",
+                "write_plan",
+                "web_search",
+                "fetch_url",
+            },
         )
         self.assertEqual(
             {schema["function"]["name"] for schema in tool_schemas(plan)},
-            {"read_file", "list_files", "grep", "bash", "web_search", "fetch_url"},
+            {
+                "read_file",
+                "list_files",
+                "grep",
+                "bash",
+                "write_plan",
+                "web_search",
+                "fetch_url",
+            },
         )
 
     def test_tool_metadata(self):
@@ -88,6 +104,11 @@ class TestTools(unittest.TestCase):
             self.assertFalse(registry[name].mutates)
         self.assertFalse(registry["write_file"].plan_allowed)
         self.assertTrue(registry["write_file"].mutates)
+        self.assertNotIn("write_plan", registry)
+        plan = default_tools("plan")
+        self.assertTrue(plan["write_plan"].plan_allowed)
+        self.assertTrue(plan["write_plan"].mutates)
+        self.assertEqual(plan["write_plan"].group, "core")
         self.assertTrue(registry["bash"].plan_allowed)
         self.assertTrue(registry["bash"].mutates)
 
@@ -151,6 +172,14 @@ class TestTools(unittest.TestCase):
         self.assertTrue(context.confirm_remote("да"))
         self.assertFalse(context.confirm_remote("нет"))
 
+    def test_context_has_confirm_ssh(self):
+        context = ToolContext(
+            workspace=self.root, confirm_ssh=lambda prompt: prompt == "да"
+        )
+        self.assertTrue(context.confirm_ssh("да"))
+        self.assertFalse(context.confirm_ssh("нет"))
+        self.assertIsNone(context.confirm_remote)
+
     def test_web_off_removes_web_tools(self):
         registry = default_tools("build", web=False)
         self.assertEqual(
@@ -158,7 +187,10 @@ class TestTools(unittest.TestCase):
             {"read_file", "list_files", "grep", "write_file", "bash"},
         )
         plan = default_tools("plan", web=False)
-        self.assertEqual(set(plan), {"read_file", "list_files", "grep", "bash"})
+        self.assertEqual(
+            set(plan),
+            {"read_file", "list_files", "grep", "bash", "write_plan"},
+        )
 
     def test_plan_mode_rejects_write_tool(self):
         with self.assertRaisesRegex(ToolError, "Неизвестный инструмент"):
@@ -287,7 +319,7 @@ class TestTools(unittest.TestCase):
         self.assertIn("Linux", result)
 
     def test_plan_bash_rejects_forbidden_command(self):
-        with self.assertRaisesRegex(ToolError, "запрещена"):
+        with self.assertRaisesRegex(ToolError, r"запрещена.*mode build"):
             self.call("bash", {"command": "rm -rf ."}, self.plan_context)
 
     def test_plan_bash_rejects_path_outside_project(self):
@@ -313,6 +345,138 @@ class TestTools(unittest.TestCase):
         with patch("mico.commands.subprocess.run", return_value=completed):
             result = self.call("bash", {"command": "uname -a"}, self.plan_context)
         self.assertIn("обрезано", result)
+
+
+class TestWritePlan(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        base = Path(self.temp.name)
+        self.root = base / "work"
+        self.root.mkdir()
+        self.plans = base / "plans"
+        self.plan_context = ToolContext(
+            workspace=self.root, mode="plan", plan_dir=self.plans
+        )
+        self.build_context = ToolContext(
+            workspace=self.root, mode="build", plan_dir=self.plans
+        )
+        self.plan_tools = default_tools("plan")
+        self.build_tools = default_tools("build")
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def write(self, title="План SSH", content="Шаг 1\n"):
+        result = run_tool(
+            self.plan_tools,
+            self.plan_context,
+            "write_plan",
+            {"title": title, "content": content},
+        )
+        return Path(result.removeprefix("План сохранён: ").strip()), result
+
+    def test_only_in_plan(self):
+        self.assertIn("write_plan", self.plan_tools)
+        self.assertNotIn("write_plan", self.build_tools)
+        with self.assertRaisesRegex(ToolError, "Неизвестный инструмент"):
+            run_tool(
+                self.build_tools,
+                self.build_context,
+                "write_plan",
+                {"title": "x", "content": "y"},
+            )
+
+    def test_creates_private_file(self):
+        path, result = self.write()
+        self.assertTrue(path.is_file())
+        self.assertEqual(path.read_text(encoding="utf-8"), "Шаг 1\n")
+        self.assertIn("План сохранён:", result)
+        self.assertRegex(
+            path.name,
+            r"^\d{8}-\d{6}-план-ssh\.md$",
+        )
+        self.assertEqual(self.plans.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+    def test_slug_is_safe(self):
+        path, _ = self.write(title="План SSH: сервер / 3x-ui")
+        self.assertTrue(path.name.endswith("-план-ssh-сервер-3x-ui.md"))
+        self.assertNotIn("/", path.name)
+        self.assertNotIn("..", path.name)
+
+    def test_unique_names(self):
+        first, _ = self.write()
+        second, _ = self.write()
+        self.assertNotEqual(first, second)
+        self.assertTrue(first.is_file())
+        self.assertTrue(second.is_file())
+
+    def test_rejects_empty_title_and_content(self):
+        for arguments in (
+            {"title": "", "content": "x"},
+            {"title": "   ", "content": "x"},
+            {"title": "x", "content": ""},
+            {"title": "x", "content": "  \n "},
+        ):
+            with self.subTest(arguments=arguments):
+                with self.assertRaisesRegex(ToolError, "title|content"):
+                    run_tool(
+                        self.plan_tools,
+                        self.plan_context,
+                        "write_plan",
+                        arguments,
+                    )
+
+    def test_limits(self):
+        with self.assertRaisesRegex(ToolError, "title слишком"):
+            self.write(title="x" * 121)
+        with self.assertRaisesRegex(ToolError, "content слишком"):
+            self.write(content="x" * (32 * 1024 + 1))
+        path, _ = self.write(content="x" * (32 * 1024))
+        self.assertEqual(path.stat().st_size, 32 * 1024 + 1)
+
+    def test_rejects_nul(self):
+        with self.assertRaisesRegex(ToolError, "недопустимый"):
+            self.write(content="x\x00y")
+
+    def test_requires_plan_dir(self):
+        context = ToolContext(workspace=self.root, mode="plan")
+        with self.assertRaisesRegex(ToolError, "папка планов"):
+            run_tool(
+                self.plan_tools,
+                context,
+                "write_plan",
+                {"title": "x", "content": "y"},
+            )
+
+    def test_read_file_can_read_plan(self):
+        path, _ = self.write()
+        result = run_tool(
+            self.plan_tools,
+            self.plan_context,
+            "read_file",
+            {"path": str(path)},
+        )
+        self.assertIn("Шаг 1", result)
+
+    def test_build_can_read_plan(self):
+        path, _ = self.write()
+        result = run_tool(
+            self.build_tools,
+            self.build_context,
+            "read_file",
+            {"path": str(path)},
+        )
+        self.assertIn("Шаг 1", result)
+
+    def test_read_file_rejects_outside_workspace_and_plans(self):
+        with self.assertRaisesRegex(ToolError, "вне рабочей"):
+            run_tool(
+                self.plan_tools,
+                self.plan_context,
+                "read_file",
+                {"path": "/etc/passwd"},
+            )
 
 
 class TestWebTools(unittest.TestCase):
