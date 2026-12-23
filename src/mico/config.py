@@ -7,7 +7,7 @@ from pathlib import Path
 
 from .themes import DEFAULT_THEME, ThemeError, get_theme
 
-DEFAULT_PROFILE = "ornith-35b"
+DEFAULT_PROFILE = "strata-qwen4"
 DEFAULT_BASE_URL = "http://127.0.0.1:8080/v1"
 DEFAULT_TEMPLATE_KWARGS = {"enable_thinking": False}
 DEFAULT_AGENTS_MAX_BYTES = 4096

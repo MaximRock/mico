@@ -46,7 +46,7 @@ class TestConfig(unittest.TestCase):
                 "strata-qwen4",
             },
         )
-        self.assertEqual(DEFAULT_PROFILE, "ornith-35b")
+        self.assertEqual(DEFAULT_PROFILE, "strata-qwen4")
         self.assertEqual(profiles["ornith-35b"].context, 16384)
         self.assertEqual(profiles["qwen35-9b"].context, 16384)
         self.assertFalse(profiles["qwen35-9b"].template_kwargs["enable_thinking"])

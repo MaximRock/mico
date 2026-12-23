@@ -183,4 +183,13 @@ def chat(
         if key not in ("reasoning_content", "reasoning")
     }
     usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+    timings = data.get("timings")
+    if isinstance(timings, dict):
+        predicted_ms = timings.get("predicted_ms")
+        if (
+            isinstance(predicted_ms, (int, float))
+            and not isinstance(predicted_ms, bool)
+            and predicted_ms > 0
+        ):
+            usage = {**usage, "predicted_ms": float(predicted_ms)}
     return message, usage

@@ -158,6 +158,21 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _tokens_per_second(usage: dict) -> float | None:
+    completion_tokens = usage.get("completion_tokens")
+    predicted_ms = usage.get("predicted_ms")
+    if (
+        isinstance(completion_tokens, (int, float))
+        and not isinstance(completion_tokens, bool)
+        and completion_tokens > 0
+        and isinstance(predicted_ms, (int, float))
+        and not isinstance(predicted_ms, bool)
+        and predicted_ms > 0
+    ):
+        return completion_tokens / (predicted_ms / 1000)
+    return None
+
+
 def _print_answer(
     message: dict,
     usage: dict,
@@ -178,9 +193,14 @@ def _print_answer(
         prompt_tokens = usage.get("prompt_tokens")
         completion_tokens = usage.get("completion_tokens")
         if prompt_tokens is not None or completion_tokens is not None:
-            ui.info(
-                f"[токены: вход {prompt_tokens or 0}, ответ {completion_tokens or 0}]"
+            line = (
+                f"[токены: вход {prompt_tokens or 0}, "
+                f"ответ {completion_tokens or 0}"
             )
+            speed = _tokens_per_second(usage)
+            if speed is not None:
+                line += f", скорость {speed:.1f} ток/с"
+            ui.info(line + "]")
 
 
 def _print_stats(steps: int, tool_calls: int, reason: str, ui: UI) -> None:
@@ -512,10 +532,14 @@ def _tokens(
         f"({len(schemas)} шт.), всего: ~{total}"
     )
     if usage:
-        print(
+        line = (
             f"последний ответ: вход {usage.get('prompt_tokens', 0)}, "
             f"выход {usage.get('completion_tokens', 0)}"
         )
+        speed = _tokens_per_second(usage)
+        if speed is not None:
+            line += f", скорость {speed:.1f} ток/с"
+        print(line)
 
 
 def _print_tools(registry: dict[str, Tool]) -> None:

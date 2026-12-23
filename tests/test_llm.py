@@ -46,6 +46,23 @@ class TestChat(unittest.TestCase):
             )
         self.assertEqual(message, {"content": "hi"})
 
+    def test_timings_predicted_ms_in_usage(self) -> None:
+        response = _Response(
+            {
+                "choices": [{"message": {"content": "ok"}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 20},
+                "timings": {"prompt_ms": 100.0, "predicted_ms": 500.0},
+            }
+        )
+        with patch("mico.llm._request", return_value=response):
+            message, usage = chat(
+                Profile(name="strata", model="qwen4-35b-a3b-compact"),
+                [{"role": "user", "content": "hi"}],
+            )
+        self.assertEqual(message, {"content": "ok"})
+        self.assertEqual(usage["completion_tokens"], 20)
+        self.assertEqual(usage["predicted_ms"], 500.0)
+
     def test_strata_context_overflow_is_recognized(self) -> None:
         response = _Response(
             {

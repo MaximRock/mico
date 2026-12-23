@@ -48,7 +48,7 @@ class AgentResult:
 
 
 def _add_usage(total: dict, usage: dict) -> None:
-    for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+    for key in ("prompt_tokens", "completion_tokens", "total_tokens", "predicted_ms"):
         value = usage.get(key)
         if isinstance(value, (int, float)):
             total[key] = total.get(key, 0) + value

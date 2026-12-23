@@ -66,6 +66,44 @@ class TestPrintAnswer(unittest.TestCase):
         _print_answer({}, {}, False, ui)
         self.assertEqual(output.getvalue(), "[пустой ответ]\n")
 
+    def test_verbose_shows_tokens_per_second(self):
+        output = io.StringIO()
+        errors = io.StringIO()
+        ui = make_ui(
+            "terminal",
+            "auto",
+            stream=output,
+            err_stream=errors,
+            env={},
+        )
+        _print_answer(
+            {"content": "ответ\n"},
+            {"prompt_tokens": 10, "completion_tokens": 50, "predicted_ms": 1000.0},
+            True,
+            ui,
+        )
+        self.assertIn("токены: вход 10, ответ 50", errors.getvalue())
+        self.assertIn("скорость 50.0 ток/с", errors.getvalue())
+
+    def test_verbose_without_timings_has_no_speed(self):
+        output = io.StringIO()
+        errors = io.StringIO()
+        ui = make_ui(
+            "terminal",
+            "auto",
+            stream=output,
+            err_stream=errors,
+            env={},
+        )
+        _print_answer(
+            {"content": "ответ\n"},
+            {"prompt_tokens": 10, "completion_tokens": 50},
+            True,
+            ui,
+        )
+        self.assertIn("[токены: вход 10, ответ 50]", errors.getvalue())
+        self.assertNotIn("ток/с", errors.getvalue())
+
 
 class TestWidth(unittest.TestCase):
     def test_auto(self):

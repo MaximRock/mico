@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from mico.agent import AgentError, run_agent
+from mico.agent import AgentError, _add_usage, run_agent
 from mico.config import Profile
 from mico.context import estimate_messages, estimate_tokens, trim, truncate_output
 from mico.session import (
@@ -75,6 +75,13 @@ def bad_json(call_id: str = "call_1") -> tuple[dict, dict]:
 
 
 class TestContext(unittest.TestCase):
+    def test_add_usage_sums_predicted_ms(self):
+        total: dict = {}
+        _add_usage(total, {"completion_tokens": 5, "predicted_ms": 250.0})
+        _add_usage(total, {"completion_tokens": 3, "predicted_ms": 150.0})
+        self.assertEqual(total["completion_tokens"], 8)
+        self.assertEqual(total["predicted_ms"], 400.0)
+
     def test_estimate_tokens(self):
         self.assertEqual(estimate_tokens(""), 0)
         self.assertGreaterEqual(estimate_tokens("abc"), 1)
