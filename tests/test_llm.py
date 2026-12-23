@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import patch
 
 from mico.config import Profile
-from mico.llm import chat
+from mico.llm import ContextOverflowError, LLMError, chat
 
 
 class _Response:
@@ -12,6 +12,7 @@ class _Response:
 
     def __init__(self, payload: dict) -> None:
         self._payload = payload
+        self.text = ""
 
     def json(self) -> dict:
         return self._payload
@@ -44,6 +45,47 @@ class TestChat(unittest.TestCase):
                 [{"role": "user", "content": "hi"}],
             )
         self.assertEqual(message, {"content": "hi"})
+
+    def test_strata_context_overflow_is_recognized(self) -> None:
+        response = _Response(
+            {
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": (
+                        "request exceeds the context window: prompt (24024 tokens) "
+                        "leaves no room to answer in the context (16384); "
+                        "requests are never truncated"
+                    ),
+                }
+            }
+        )
+        response.status_code = 400
+        with patch("mico.llm._request", return_value=response):
+            with self.assertRaises(ContextOverflowError) as caught:
+                chat(
+                    Profile(name="strata", model="qwen4-35b-a3b-compact"),
+                    [{"role": "user", "content": "hi"}],
+                )
+        self.assertIn("Контекст переполнен", str(caught.exception))
+
+    def test_http_error_names_server_generically(self) -> None:
+        response = _Response(
+            {
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": "bad request",
+                }
+            }
+        )
+        response.status_code = 400
+        with patch("mico.llm._request", return_value=response):
+            with self.assertRaises(LLMError) as caught:
+                chat(
+                    Profile(name="strata", model="qwen4-35b-a3b-compact"),
+                    [{"role": "user", "content": "hi"}],
+                )
+        self.assertIn("Сервер вернул HTTP 400", str(caught.exception))
+        self.assertNotIn("llama-server", str(caught.exception))
 
 
 if __name__ == "__main__":

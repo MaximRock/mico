@@ -43,6 +43,7 @@ class TestConfig(unittest.TestCase):
                 "qwen3-coder-30b",
                 "qwen36-35b",
                 "inkling-mini",
+                "strata-qwen4",
             },
         )
         self.assertEqual(DEFAULT_PROFILE, "ornith-35b")
@@ -53,6 +54,9 @@ class TestConfig(unittest.TestCase):
             profiles["inkling-mini"].template_kwargs,
             {"reasoning_effort": 0.0, "enable_thinking": False},
         )
+        self.assertEqual(profiles["strata-qwen4"].base_url, "http://127.0.0.1:8080/v1")
+        self.assertEqual(profiles["strata-qwen4"].context, 16384)
+        self.assertFalse(profiles["strata-qwen4"].template_kwargs["enable_thinking"])
 
     def test_merge_custom_profile(self):
         self.write(

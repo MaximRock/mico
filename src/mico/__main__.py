@@ -93,7 +93,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--cwd", default=".", help="рабочая папка проекта")
     parser.add_argument(
         "--base-url",
-        help="адрес llama-server, например http://127.0.0.1:8080/v1",
+        help="адрес сервера (llama-server, Strata), например http://127.0.0.1:8080/v1",
     )
     parser.add_argument("--model", help="имя модели или auto")
     parser.add_argument("--theme", help="цветовая тема: terminal или line")

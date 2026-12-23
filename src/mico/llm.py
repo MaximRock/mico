@@ -44,7 +44,7 @@ def _request(
     except requests.exceptions.ConnectionError as error:
         raise LLMError(
             f"Сервер не отвечает: {profile.base_url}\n"
-            "Запусти llama-server и повтори."
+            "Запусти llama-server или Strata и повтори."
         ) from error
     except requests.exceptions.Timeout as error:
         raise LLMError(
@@ -79,6 +79,8 @@ def _raise_http_error(response: requests.Response) -> None:
                 kind == "exceed_context_size_error"
                 or "exceed_context_size" in kind
                 or "exceeds the available context size" in message
+                or "exceeds the context window" in message
+                or "leaves no room to answer in the context" in message
             ):
                 n_prompt = error.get("n_prompt_tokens")
                 n_ctx = error.get("n_ctx")
@@ -87,14 +89,14 @@ def _raise_http_error(response: requests.Response) -> None:
                     detail = f" Запрос: {n_prompt}, доступно: {n_ctx}."
                 raise ContextOverflowError(f"Контекст переполнен.{detail}")
             raise LLMError(
-                f"llama-server вернул HTTP {response.status_code}: {message}"
+                f"Сервер вернул HTTP {response.status_code}: {message}"
             )
         if isinstance(error, str):
             raise LLMError(
-                f"llama-server вернул HTTP {response.status_code}: {error}"
+                f"Сервер вернул HTTP {response.status_code}: {error}"
             )
     text = response.text.strip()[:500] or "(пустой ответ)"
-    raise LLMError(f"llama-server вернул HTTP {response.status_code}: {text}")
+    raise LLMError(f"Сервер вернул HTTP {response.status_code}: {text}")
 
 
 def models(profile: Profile) -> list[str]:

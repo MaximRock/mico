@@ -140,6 +140,12 @@ def default_profiles() -> dict[str, Profile]:
             # (Inkling его игнорирует, Qwen без него включил бы thinking).
             template_kwargs={"reasoning_effort": 0.0, "enable_thinking": False},
         ),
+        "strata-qwen4": Profile(
+            name="strata-qwen4",
+            base_url="http://127.0.0.1:8080/v1",
+            context=16384,
+            template_kwargs={"enable_thinking": False},
+        ),
     }
 
 
