@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from mico.tools import (
     SCHEMA_BUDGET,
+    Approvals,
     Tool,
     ToolContext,
     ToolError,
@@ -179,6 +180,17 @@ class TestTools(unittest.TestCase):
         self.assertTrue(context.confirm_ssh("да"))
         self.assertFalse(context.confirm_ssh("нет"))
         self.assertIsNone(context.confirm_remote)
+        self.assertFalse(context.approvals.auto)
+        self.assertFalse(context.approvals.turn_approved)
+
+    def test_approvals_reset(self):
+        approvals = Approvals(auto=True, turn_approved=True)
+        approvals.reset_turn()
+        self.assertFalse(approvals.turn_approved)
+        self.assertTrue(approvals.auto)
+        approvals.reset()
+        self.assertFalse(approvals.auto)
+        self.assertFalse(approvals.turn_approved)
 
     def test_web_off_removes_web_tools(self):
         registry = default_tools("build", web=False)

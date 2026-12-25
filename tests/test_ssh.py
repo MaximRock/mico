@@ -1112,8 +1112,9 @@ class TestSSHTool(unittest.TestCase):
 
 
 class TestMainRemoteFlag(unittest.TestCase):
-    def test_repl_yes_remote_enables_auto_confirm_for_mcp_only(self):
+    def _repl_context(self, *arguments: str, cwd: str | None = None):
         with tempfile.TemporaryDirectory() as temporary:
+            folder = cwd or temporary
             config = Path(temporary) / "config.json"
             config.write_text("{}", encoding="utf-8")
             output = io.StringIO()
@@ -1125,18 +1126,97 @@ class TestMainRemoteFlag(unittest.TestCase):
                         "--config",
                         str(config),
                         "--cwd",
-                        temporary,
-                        "--yes-remote",
+                        folder,
+                        *arguments,
                     ]
                 )
-            context = repl.call_args.args[5]
-            # MCP: автоматически да.
-            self.assertTrue(context.confirm_remote("Записать?"))
-            # SSH: --yes-remote не помогает, всё равно спрашивает y/N.
-            with patch("builtins.input", return_value="y"):
-                self.assertTrue(context.confirm_ssh("Выполнить?"))
-            with patch("builtins.input", return_value="n"):
-                self.assertFalse(context.confirm_ssh("Выполнить?"))
+            return repl.call_args.args[5]
+
+    def test_repl_yes_remote_enables_auto_confirm_for_mcp_only(self):
+        context = self._repl_context("--yes-remote")
+        # MCP: автоматически да, но ход это не одобряет.
+        self.assertTrue(context.confirm_remote("Записать?"))
+        self.assertFalse(context.approvals.turn_approved)
+        # SSH: --yes-remote не помогает, всё равно спрашивает y/N.
+        with patch("builtins.input", return_value="y"):
+            self.assertTrue(context.confirm_ssh("Выполнить?"))
+        self.assertTrue(context.approvals.turn_approved)
+        # В этом же ходе второй вызов уже без вопроса.
+        with patch(
+            "builtins.input",
+            side_effect=AssertionError("не должен спрашивать"),
+        ):
+            self.assertTrue(context.confirm_ssh("Выполнить ещё?"))
+        context.approvals.reset_turn()
+        with patch("builtins.input", return_value="n"):
+            self.assertFalse(context.confirm_ssh("После сброса?"))
+
+    def test_repl_confirm_asks_once_per_turn_for_local_write(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            context = self._repl_context("--mode", "build", cwd=temporary)
+            registry = default_tools("build")
+            errors = io.StringIO()
+            with patch("builtins.input", return_value="y") as ask, redirect_stderr(
+                errors
+            ):
+                run_tool(
+                    registry,
+                    context,
+                    "write_file",
+                    {"path": "a.txt", "content": "one\n"},
+                )
+                run_tool(
+                    registry,
+                    context,
+                    "write_file",
+                    {"path": "b.txt", "content": "two\n"},
+                )
+            self.assertEqual(ask.call_count, 1)
+            self.assertEqual(
+                (Path(temporary) / "a.txt").read_text(encoding="utf-8"),
+                "one\n",
+            )
+            self.assertEqual(
+                (Path(temporary) / "b.txt").read_text(encoding="utf-8"),
+                "two\n",
+            )
+            self.assertTrue(context.approvals.turn_approved)
+
+            context.approvals.reset_turn()
+            with patch("builtins.input", return_value="n"), redirect_stderr(
+                errors
+            ):
+                with self.assertRaisesRegex(ToolError, "Отказ"):
+                    run_tool(
+                        registry,
+                        context,
+                        "write_file",
+                        {"path": "c.txt", "content": "three\n"},
+                    )
+            self.assertFalse((Path(temporary) / "c.txt").exists())
+
+    def test_repl_auto_confirm_skips_all_prompts(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            context = self._repl_context("--mode", "build", cwd=temporary)
+            context.approvals.auto = True
+            registry = default_tools("build")
+            with patch(
+                "builtins.input",
+                side_effect=AssertionError("не должен спрашивать"),
+            ):
+                run_tool(
+                    registry,
+                    context,
+                    "write_file",
+                    {"path": "auto.txt", "content": "ok\n"},
+                )
+                self.assertTrue(context.confirm("локально?"))
+                self.assertTrue(context.confirm_ssh("ssh?"))
+                self.assertTrue(context.confirm_remote("mcp?"))
+            self.assertEqual(
+                (Path(temporary) / "auto.txt").read_text(encoding="utf-8"),
+                "ok\n",
+            )
 
     def test_one_shot_ssh_confirm_is_none_but_mcp_auto(self):
         with tempfile.TemporaryDirectory() as temporary:

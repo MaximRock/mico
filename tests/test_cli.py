@@ -506,8 +506,108 @@ class TestReplCommands(unittest.TestCase):
             self.assertIn("/resume", output)
             self.assertIn("/delete", output)
             self.assertIn("/rename", output)
+            self.assertIn("/mode", output)
+            self.assertIn("/auto", output)
             self.assertIn("/tools", output)
             self.assertIn("Продолжить: /resume", output)
+
+    def test_auto_command_toggles_and_resets_on_mode_plan(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            config, profile, ui = self._setup(workspace)
+            context = ToolContext(workspace, mode="plan")
+            result, output = self._run(
+                config,
+                profile,
+                workspace,
+                ui,
+                [
+                    ("/auto", None),
+                    ("/auto on", None),
+                    ("/mode build", None),
+                    ("/auto on", None),
+                    ("/auto", None),
+                    ("/auto off", None),
+                    ("/auto", None),
+                    ("/auto on", None),
+                    ("/mode plan", None),
+                    ("/exit", None),
+                ],
+                self._fake_ask([]),
+                context,
+            )
+
+            self.assertEqual(result, 0)
+            self.assertIn("Автоподтверждение: выкл", output)
+            self.assertIn("только в build", ui.err_stream.getvalue())
+            self.assertIn("Автоподтверждение включено", output)
+            self.assertIn("Автоподтверждение: вкл", output)
+            self.assertIn("Автоподтверждение выключено", output)
+            self.assertIn("Автоподтверждение выключено.", output)
+            self.assertFalse(context.approvals.auto)
+            self.assertFalse(context.approvals.turn_approved)
+
+    def test_auto_invalid_argument(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            config, profile, ui = self._setup(workspace)
+            context = ToolContext(workspace, mode="build")
+            result, _output = self._run(
+                config,
+                profile,
+                workspace,
+                ui,
+                [("/auto maybe", None), ("/exit", None)],
+                self._fake_ask([]),
+                context,
+            )
+            self.assertEqual(result, 0)
+            self.assertIn("Неизвестный аргумент /auto", ui.err_stream.getvalue())
+            self.assertFalse(context.approvals.auto)
+
+    def test_auto_resets_on_new(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            config, profile, ui = self._setup(workspace)
+            context = ToolContext(workspace, mode="build")
+            result, output = self._run(
+                config,
+                profile,
+                workspace,
+                ui,
+                [("/auto on", None), ("/new", None), ("/exit", None)],
+                self._fake_ask([]),
+                context,
+            )
+            self.assertEqual(result, 0)
+            self.assertIn("Автоподтверждение выключено.", output)
+            self.assertFalse(context.approvals.auto)
+
+    def test_new_message_resets_turn_approval(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            config, profile, ui = self._setup(workspace)
+            context = ToolContext(workspace, mode="build")
+            context.approvals.turn_approved = True
+            seen: list[bool] = []
+
+            def ask(profile, messages, schemas, ctx, registry, ui):
+                seen.append(ctx.approvals.turn_approved)
+                ctx.approvals.turn_approved = True
+                messages.append({"role": "assistant", "content": "ответ"})
+                return AgentResult(messages, "ответ", 1, 0, {}, "final")
+
+            result, _output = self._run(
+                config,
+                profile,
+                workspace,
+                ui,
+                [("первый", None), ("второй", None), ("/exit", None)],
+                ask,
+                context,
+            )
+            self.assertEqual(result, 0)
+            self.assertEqual(seen, [False, False])
 
     def test_tools_lists_active_groups_and_schema_budget(self):
         with tempfile.TemporaryDirectory() as temporary:

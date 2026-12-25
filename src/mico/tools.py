@@ -6,7 +6,7 @@ import os
 import re
 import subprocess
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Callable
@@ -49,6 +49,19 @@ class ToolError(Exception):
     pass
 
 
+@dataclass
+class Approvals:
+    auto: bool = False
+    turn_approved: bool = False
+
+    def reset_turn(self) -> None:
+        self.turn_approved = False
+
+    def reset(self) -> None:
+        self.auto = False
+        self.turn_approved = False
+
+
 @dataclass(frozen=True)
 class ToolContext:
     workspace: Path
@@ -60,6 +73,7 @@ class ToolContext:
     agents: AgentSettings = AgentSettings()
     ssh: SSHSettings = SSHSettings()
     plan_dir: Path | None = None
+    approvals: Approvals = field(default_factory=Approvals)
 
 
 @dataclass(frozen=True)

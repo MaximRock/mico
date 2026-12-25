@@ -49,6 +49,7 @@ from .session import (
 )
 from .tools import (
     SCHEMA_BUDGET,
+    Approvals,
     Tool,
     ToolContext,
     ToolError,
@@ -223,6 +224,15 @@ def _confirm_fixed(allowed: bool, ui: UI) -> Callable[[str], bool]:
         return allowed
 
     return confirm
+
+
+def _approve(approvals: Approvals, ui: UI, prompt: str) -> bool:
+    if approvals.auto or approvals.turn_approved:
+        return True
+    if not _confirm_interactive(prompt, ui):
+        return False
+    approvals.turn_approved = True
+    return True
 
 
 def _enable_utf8_input() -> list | None:
@@ -867,6 +877,7 @@ def _print_help() -> None:
         "  /delete [номер|ID|имя] — удалить сессию этой папки (с подтверждением)\n"
         "  /rename <имя>    — имя текущей сессии; /rename <номер|ID> <имя>; '-' сбросить\n"
         "  /mode [plan|build] — показать или переключить режим\n"
+        "  /auto [on|off]   — автоподтверждение изменений в build без y/N\n"
         "  /tools           — активные инструменты по группам\n"
         "  /tokens          — оценка истории, схем и расход последнего ответа\n"
         "  /help            — эта справка"
@@ -950,6 +961,8 @@ def _run_repl(
             _print_tools(registry)
             continue
         if text == "/new":
+            was_auto = context.approvals.auto
+            context.approvals.reset()
             messages[:] = _new_messages(context)
             last_usage = {}
             try:
@@ -958,6 +971,8 @@ def _run_repl(
             except SessionError as error:
                 ui.error(f"Ошибка: {error}")
                 session = None
+            if was_auto:
+                print("Автоподтверждение выключено.")
             continue
         if text == "/resume" or text.startswith("/resume "):
             argument = text[len("/resume") :].strip()
@@ -999,17 +1014,60 @@ def _run_repl(
             except ToolError as error:
                 ui.error(f"Ошибка: {error}")
                 continue
+            was_auto = context.approvals.auto
             context = replace(context, mode=argument)
+            if argument == "plan":
+                context.approvals.reset()
+            else:
+                context.approvals.reset_turn()
             registry = new_registry
             schemas = tool_schemas(registry)
             _refresh_system(messages, context)
             print(f"Режим: {argument}")
+            if argument == "plan" and was_auto:
+                print("Автоподтверждение выключено.")
+            continue
+        if text == "/auto" or text.startswith("/auto "):
+            argument = text[len("/auto") :].strip().lower()
+            if not argument:
+                state = "вкл" if context.approvals.auto else "выкл"
+                print(
+                    f"Автоподтверждение: {state}. "
+                    "Переключить: /auto on или /auto off"
+                )
+                continue
+            if argument not in {"on", "off"}:
+                ui.error(
+                    f"Неизвестный аргумент /auto «{argument}». "
+                    "Доступно: on, off"
+                )
+                continue
+            if argument == "on":
+                if context.mode != "build":
+                    ui.info(
+                        "Автоподтверждение включается только в build. "
+                        "Сначала: /mode build"
+                    )
+                    continue
+                context.approvals.auto = True
+                context.approvals.reset_turn()
+                print(
+                    "Автоподтверждение включено: изменения в build выполняются "
+                    "без y/N. Выключить: /auto off или /mode plan."
+                )
+            else:
+                context.approvals.reset()
+                print(
+                    "Автоподтверждение выключено: "
+                    "один y/N на сообщение в build."
+                )
             continue
         if text == "/tokens":
             _tokens(messages, last_usage, profile, schemas)
             continue
 
         session = _ensure_session(session, config, workspace, profile, verbose, ui)
+        context.approvals.reset_turn()
         start = len(messages)
         messages.append({"role": "user", "content": text})
         if not ui.plain:
@@ -1143,6 +1201,7 @@ def main(argv: list[str] | None = None) -> int:
     if agents:
         for warning in load_agents(workspace, config.agents.max_bytes).warnings:
             print(warning, file=sys.stderr)
+    approvals = Approvals()
     if args.prompt is not None:
         ui.app_header(header_model)
         confirm = _confirm_fixed(args.yes, ui)
@@ -1153,17 +1212,14 @@ def main(argv: list[str] | None = None) -> int:
     else:
 
         def confirm(prompt: str) -> bool:
-            return _confirm_interactive(prompt, ui)
+            return _approve(approvals, ui, prompt)
 
-        def confirm_ssh(prompt: str) -> bool:
-            return _confirm_interactive(prompt, ui)
+        confirm_ssh = confirm
 
         if args.yes_remote:
             confirm_remote = _confirm_fixed(True, ui)
         else:
-
-            def confirm_remote(prompt: str) -> bool:
-                return _confirm_interactive(prompt, ui)
+            confirm_remote = confirm
 
     tool_context = ToolContext(
         workspace=workspace,
@@ -1175,6 +1231,7 @@ def main(argv: list[str] | None = None) -> int:
         agents=replace(config.agents, enabled=agents),
         ssh=ssh_settings,
         plan_dir=state_dir() / "plans",
+        approvals=approvals,
     )
     if args.prompt is not None:
         try:

@@ -112,9 +112,9 @@ mico/
 | `read_file(path, start, end)` | чтение | нумерация строк в выводе |
 | `list_files(path, depth)` | чтение | глубина до 3, до 300 записей |
 | `grep(pattern, path, include)` | чтение | `rg`, запасной `grep`; вывод `path:line: текст` |
-| `write_file(path, content)` | запись | только `build`; diff + подтверждение `y/N`, атомарная запись |
+| `write_file(path, content)` | запись | только `build`; diff, один `y/N` на сообщение (или `/auto`), атомарная запись |
 | `write_plan(title, content)` | запись | только `plan`; файл в `state_dir()/plans`, права `0600`, без подтверждения |
-| `bash(command)` | выполнение | `shell=False`; в `plan` — только read-only белый список внутри workspace, в `build` — любая команда с подтверждением |
+| `bash(command)` | выполнение | `shell=False`; в `plan` — только read-only белый список внутри workspace, в `build` — любая команда с подтверждением (один `y/N` на сообщение или `/auto`) |
 
 Сетевые инструменты (группа `web`, отключаются `--no-web`):
 
@@ -127,8 +127,8 @@ mico/
 
 | Группа | Инструменты | Примечание |
 |---|---|---|
-| `ssh` | `ssh(action, host, section, path, command, content)` | включён только конфигом/`--ssh`; `info` по секциям (`base`…`logs`), `read`/`run` в `plan` внутри `read_roots`, `write`/`script` только в `build` внутри `write_roots` с `confirm_ssh` (всегда `y/N`, в `-p` запрещены); `run`/`script` с `timeout` 1–900 с; секреты закрыты deny-list; корни — ограничитель путей, а не песочница |
-| `mcp:<server>` | `mcp_<server>_<tool>(...)` | stdio/Streamable HTTP; максимум 6 инструментов, схемы — не больше 25% бюджета входа (`--force-mcp` отменяет); `read_only: true` разрешает `plan`, остальные — только `build` с `confirm_remote` |
+| `ssh` | `ssh(action, host, section, path, command, content)` | включён только конфигом/`--ssh`; `info` по секциям (`base`…`logs`), `read`/`run` в `plan` внутри `read_roots`, `write`/`script` только в `build` внутри `write_roots`; подтверждение: один `y/N` на сообщение в `build`, `/auto on` — без вопросов, в `-p` запрещены; `run`/`script` с `timeout` 1–900 с; секреты закрыты deny-list; корни — ограничитель путей, а не песочница |
+| `mcp:<server>` | `mcp_<server>_<tool>(...)` | stdio/Streamable HTTP; максимум 6 инструментов, схемы — не больше 25% бюджета входа (`--force-mcp` отменяет); `read_only: true` разрешает `plan`, остальные — только `build` с тем же подтверждением (или `--yes-remote`) |
 
 Действия `ssh`:
 
@@ -136,9 +136,9 @@ mico/
 |---|---|---|---|
 | `info(section)` | да, 10 секций | да | нет |
 | `read(path)` | да, `read_roots` | да, `read_roots` | нет |
-| `run(command, timeout)` | только read-only белый список | любая команда | в `build` всегда `y/N` |
-| `write(path, content)` | нет | да, `write_roots` + diff | всегда `y/N` |
-| `script(script, timeout)` | нет | целый скрипт до 20 КБ | всегда `y/N`, весь скрипт виден |
+| `run(command, timeout)` | только read-only белый список | любая команда | один `y/N` на сообщение в `build` (`/auto` — без вопросов) |
+| `write(path, content)` | нет | да, `write_roots` + diff | один `y/N` на сообщение в `build` (`/auto` — без вопросов) |
+| `script(script, timeout)` | нет | целый скрипт до 20 КБ | один `y/N` на сообщение; весь скрипт виден (`/auto` — без вопросов) |
 
 Свои MCP-серверы в комплекте (`mcp/`): `mico-system` (только чтение),
 `mico-project` (только чтение, sandbox внутри workspace) и `mico-notes`
