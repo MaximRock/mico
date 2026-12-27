@@ -1109,6 +1109,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Ошибка: {error}", file=sys.stderr)
         return 2
     ui = make_ui(width=width)
+    workspace = Path(args.cwd).expanduser().resolve()
+    project_mcp = (workspace / ".mico" / "mcp.json").is_file()
     try:
         config = load_config(Path(args.config) if args.config else None)
         theme_name = select_theme(config, args.theme)
@@ -1116,7 +1118,7 @@ def main(argv: list[str] | None = None) -> int:
         web = select_web(config, args.web)
         agents = select_agents(config, args.agents)
         ssh_settings = select_ssh(config, args.ssh)
-        mcp_servers = select_mcp(config, args.mcp)
+        mcp_servers = select_mcp(config, args.mcp, project_mcp=project_mcp)
         profile = select_profile(
             config,
             name=args.profile,
@@ -1130,7 +1132,6 @@ def main(argv: list[str] | None = None) -> int:
     ui = make_ui(theme_name, args.color, width=width)
     if args.no_timestamps or os.environ.get("MICO_TIMESTAMPS") == "0":
         ui.theme = replace(ui.theme, show_timestamps=False)
-    workspace = Path(args.cwd).expanduser().resolve()
     if not workspace.is_dir():
         ui.error(f"Ошибка: папка не найдена: {workspace}")
         return 2

@@ -664,12 +664,15 @@ def select_ssh(config: Config, flag: bool | None = None) -> SSHSettings:
 
 
 def select_mcp(
-    config: Config, flag: bool | None = None
+    config: Config,
+    flag: bool | None = None,
+    project_mcp: bool = False,
 ) -> dict[str, MCPServer]:
     if flag is not None:
         enabled = flag
     else:
-        enabled = _env_bool("MICO_MCP", False)
+        env = os.environ.get("MICO_MCP")
+        enabled = _env_bool("MICO_MCP", False) if env else project_mcp
     if not enabled:
         return {}
     return {

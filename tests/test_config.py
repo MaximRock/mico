@@ -480,6 +480,27 @@ class TestConfig(unittest.TestCase):
             with self.assertRaisesRegex(ConfigError, "MICO_MCP"):
                 select_mcp(config)
 
+    def test_mcp_project_auto_enable(self):
+        self.write({"mcp": {"graft": {"command": ["graft", "mcp"]}}})
+        config = load_config(self.path)
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(select_mcp(config), {})
+            self.assertIn("graft", select_mcp(config, project_mcp=True))
+            self.assertEqual(
+                select_mcp(config, False, project_mcp=True), {}
+            )
+        with patch.dict(os.environ, {"MICO_MCP": "0"}, clear=False):
+            self.assertEqual(
+                select_mcp(config, project_mcp=True), {}
+            )
+        with patch.dict(os.environ, {"MICO_MCP": "1"}, clear=False):
+            self.assertIn(
+                "graft", select_mcp(config, project_mcp=False)
+            )
+        with patch.dict(os.environ, {"MICO_MCP": "maybe"}, clear=False):
+            with self.assertRaisesRegex(ConfigError, "MICO_MCP"):
+                select_mcp(config, project_mcp=True)
+
     def test_mcp_disabled_server_is_skipped(self):
         self.write(
             {"mcp": {"graft": {"command": ["graft", "mcp"], "enabled": False}}}
