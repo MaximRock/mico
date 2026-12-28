@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -205,7 +206,14 @@ class TestChronicleCompaction(unittest.TestCase):
                         "### План в работе\n- переписать план\n```"
                     ),
                 },
-                {"finish_reason": "stop"},
+                {
+                    "prompt_tokens": 100,
+                    "completion_tokens": 20,
+                    "total_tokens": 120,
+                    "duration_ms": 321.5,
+                    "finish_reason": "stop",
+                    "timings": {"prompt_ms": 200.0, "predicted_ms": 100.0},
+                },
             )
 
         result = compact_history(
@@ -229,6 +237,19 @@ class TestChronicleCompaction(unittest.TestCase):
         self.assertIn("нужно создать сайт по продаже памятников", request[1]["content"])
         self.assertIn("write_plan", request[1]["content"])
         self.assertIn("План сохранён", request[1]["content"])
+        self.assertEqual(result.call["purpose"], "chronicle")
+        self.assertIsNone(result.call["error"])
+        self.assertTrue(result.call["at"].endswith("+00:00"))
+        self.assertEqual(result.call["duration_ms"], 321.5)
+        self.assertEqual(result.call["finish_reason"], "stop")
+        self.assertEqual(
+            result.call["usage"],
+            {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120},
+        )
+        self.assertEqual(
+            result.call["timings"],
+            {"prompt_ms": 200.0, "predicted_ms": 100.0},
+        )
 
     def test_compact_history_falls_back_on_empty_length_or_error(self):
         profile = make_profile()
@@ -263,6 +284,39 @@ class TestChronicleCompaction(unittest.TestCase):
                 self.assertIn("Старое решение", result.chronicle)
                 self.assertIn("важная реплика", result.chronicle)
                 self.assertTrue(result.dropped_messages)
+                self.assertEqual(result.call["purpose"], "chronicle")
+                if fake_chat is failing_chat:
+                    self.assertEqual(result.call["duration_ms"], 0.0)
+                    self.assertIsNone(result.call["finish_reason"])
+                    self.assertEqual(result.call["usage"], {})
+                    self.assertEqual(result.call["timings"], {})
+                    self.assertIn("RuntimeError", result.call["error"])
+                    self.assertIn("сервер недоступен", result.call["error"])
+                else:
+                    self.assertIsNone(result.call["error"])
+                    self.assertEqual(
+                        result.call["finish_reason"],
+                        "length" if fake_chat is length_chat else "stop",
+                    )
+
+    def test_compact_history_error_is_short(self):
+        profile = make_profile()
+        messages = [
+            {"role": "system", "content": "SYS"},
+            {"role": "user", "content": "важная реплика"},
+            *make_turns(6),
+        ]
+
+        def failing_chat(profile, request, tools=None, **kwargs):
+            raise ValueError("длинная ошибка\n" + "x" * 1000)
+
+        result = compact_history(profile, messages, chat_fn=failing_chat)
+        self.assertIsNotNone(result)
+        self.assertTrue(result.used_fallback)
+        self.assertEqual(result.call["purpose"], "chronicle")
+        self.assertIn("ValueError:", result.call["error"])
+        self.assertLessEqual(len(result.call["error"]), 500)
+        self.assertNotIn("\n", result.call["error"])
 
     def test_fallback_chronicle_includes_paths(self):
         messages = [
@@ -327,7 +381,14 @@ class TestChronicleCompaction(unittest.TestCase):
                             "### План в работе\n- план дизайна"
                         ),
                     },
-                    {"finish_reason": "stop"},
+                    {
+                        "prompt_tokens": 100,
+                        "completion_tokens": 20,
+                        "total_tokens": 120,
+                        "duration_ms": 321.5,
+                        "finish_reason": "stop",
+                        "timings": {"predicted_ms": 100.0},
+                    },
                 )
 
             with patch("mico.chronicle.chat", side_effect=fake_chat):
@@ -347,6 +408,59 @@ class TestChronicleCompaction(unittest.TestCase):
             self.assertNotIn("вопрос 0", " ".join(
                 str(message.get("content") or "") for message in restored
             ))
+            records = [
+                json.loads(line)
+                for line in session.path.read_text(encoding="utf-8").splitlines()
+            ]
+            self.assertEqual(
+                [record["type"] for record in records[-2:]],
+                ["llm_call", "chronicle"],
+            )
+            call = records[-2]
+            self.assertEqual(call["purpose"], "chronicle")
+            self.assertIsNone(call["error"])
+            self.assertEqual(call["duration_ms"], 321.5)
+            self.assertEqual(call["usage"]["total_tokens"], 120)
+            self.assertEqual(call["timings"], {"predicted_ms": 100.0})
+
+    def test_compact_if_needed_writes_failed_chronicle_call(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            profile = make_profile()
+            session = create_session(
+                workspace / "sessions", workspace, profile
+            )
+            context = ToolContext(workspace=workspace)
+            messages = [
+                {"role": "system", "content": "SYS"},
+                *make_turns(6),
+                {"role": "user", "content": "последний"},
+            ]
+
+            def failing_chat(profile, request, tools=None, **kwargs):
+                raise RuntimeError("сервер недоступен")
+
+            with patch("mico.chronicle.chat", side_effect=failing_chat):
+                new_context = _compact_if_needed(
+                    profile, messages, [], context, session, make_ui()
+                )
+
+            self.assertIn("Хроника хода (кратко)", new_context.chronicle)
+            records = [
+                json.loads(line)
+                for line in session.path.read_text(encoding="utf-8").splitlines()
+            ]
+            calls = [
+                record for record in records if record["type"] == "llm_call"
+            ]
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0]["purpose"], "chronicle")
+            self.assertEqual(calls[0]["usage"], {})
+            self.assertEqual(calls[0]["timings"], {})
+            self.assertIsNone(calls[0]["finish_reason"])
+            self.assertIn("RuntimeError", calls[0]["error"])
+            self.assertIn("сервер недоступен", calls[0]["error"])
+            self.assertIn("chronicle", [record["type"] for record in records])
 
     def test_system_prompt_includes_chronicle(self):
         prompt = system_prompt(
@@ -440,6 +554,18 @@ class TestChronicleRepl(unittest.TestCase):
             loaded = load_session(path)
             self.assertIn("запомнить старый чат", loaded.chronicle)
             self.assertGreater(loaded.chronicle_covers, 0)
+            records = [
+                json.loads(line)
+                for line in path.read_text(encoding="utf-8").splitlines()
+            ]
+            self.assertIn(
+                "chronicle",
+                [
+                    record.get("purpose")
+                    for record in records
+                    if record.get("type") == "llm_call"
+                ],
+            )
 
     def test_resume_restores_chronicle_and_messages_after_it(self):
         with tempfile.TemporaryDirectory() as temporary:

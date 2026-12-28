@@ -45,6 +45,7 @@ from .session import (
     Session,
     SessionError,
     append_chronicle,
+    append_llm_call,
     append_message,
     check_workspace,
     clear_session_name,
@@ -54,6 +55,7 @@ from .session import (
     load_session,
     rename_session,
     restore_messages,
+    utc_now,
     validate_name,
 )
 from .tools import (
@@ -494,6 +496,11 @@ def _compact_if_needed(
     if result is None:
         return context
     covers = session.chronicle_covers + len(result.dropped_messages)
+    if result.call is not None:
+        try:
+            append_llm_call(session, result.call)
+        except SessionError as error:
+            print(f"Внимание: {error}", file=sys.stderr)
     try:
         append_chronicle(session, result.chronicle, covers)
     except SessionError as error:
@@ -542,8 +549,11 @@ def _run_once(
     context: ToolContext,
     registry: dict[str, Tool],
     ui: UI,
+    session_dir: Path | None = None,
 ) -> int:
     messages = _new_messages(context)
+    start = len(messages)
+    user_at = utc_now()
     messages.append({"role": "user", "content": prompt})
     if not ui.plain:
         print(file=ui.stream)
@@ -556,6 +566,14 @@ def _run_once(
     except (AgentError, LLMError) as error:
         ui.error(f"Ошибка: {error}")
         return 1
+    session: Session | None = None
+    if session_dir is not None:
+        try:
+            session = create_session(session_dir, workspace, profile)
+        except SessionError as error:
+            print(f"Внимание: сессии недоступны: {error}", file=sys.stderr)
+    _persist(session, messages, start, at_by_index={start: user_at})
+    _persist_llm_calls(session, result.calls)
     timestamp = datetime.datetime.now().strftime("%H:%M:%S")
     if not ui.plain:
         print(file=ui.stream)
@@ -573,12 +591,33 @@ def _run_once(
     return 0
 
 
-def _persist(session: Session | None, messages: list[dict], start: int) -> None:
+def _persist(
+    session: Session | None,
+    messages: list[dict],
+    start: int,
+    at_by_index: dict[int, str] | None = None,
+) -> None:
     if session is None:
         return
-    for message in messages[start:]:
+    for index in range(start, len(messages)):
+        message = messages[index]
+        at = None
+        if at_by_index is not None:
+            at = at_by_index.get(index)
+        if at is None:
+            at = utc_now()
         try:
-            append_message(session, message)
+            append_message(session, message, at=at)
+        except SessionError as error:
+            print(f"Внимание: {error}", file=sys.stderr)
+
+
+def _persist_llm_calls(session: Session | None, calls: list[dict]) -> None:
+    if session is None:
+        return
+    for call in calls:
+        try:
+            append_llm_call(session, call)
         except SessionError as error:
             print(f"Внимание: {error}", file=sys.stderr)
 
@@ -1140,6 +1179,7 @@ def _run_repl(
             ui.error("\nСжатие отменено.")
             continue
         start = len(messages)
+        user_at = utc_now()
         messages.append({"role": "user", "content": text})
         if not ui.plain:
             if input_timestamp is None:
@@ -1157,9 +1197,15 @@ def _run_repl(
         except (AgentError, LLMError) as error:
             ui.error(f"Ошибка: {error}")
         finally:
-            _persist(session, messages, start)
+            _persist(
+                session,
+                messages,
+                start,
+                at_by_index={start: user_at},
+            )
         if result is None:
             continue
+        _persist_llm_calls(session, result.calls)
         last_usage = result.usage
         timestamp = datetime.datetime.now().strftime("%H:%M:%S")
         if not ui.plain:
@@ -1322,6 +1368,7 @@ def main(argv: list[str] | None = None) -> int:
                 tool_context,
                 registry,
                 ui,
+                session_dir=config.session_dir,
             )
         finally:
             if mcp_manager is not None:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import pty
 import threading
@@ -12,7 +13,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-from mico.agent import AgentResult
+from mico.agent import AgentResult, run_agent as agent_run_agent
 from mico.__main__ import (
     _ask,
     _build_parser,
@@ -22,6 +23,7 @@ from mico.__main__ import (
     _print_answer,
     _read_line,
     _read_line_interactive,
+    _run_once,
     _run_repl,
     _restore_terminal,
     _selected_width,
@@ -1663,6 +1665,140 @@ class TestAskMemory(unittest.TestCase):
                 )
 
             self.assertNotIn("нет-такого.py", captured["system"])
+
+
+class TestSessionMetrics(unittest.TestCase):
+    def _ui(self) -> UI:
+        return UI(
+            get_theme("terminal"),
+            color=False,
+            plain=True,
+            stream=io.StringIO(),
+            err_stream=io.StringIO(),
+        )
+
+    def _fake_run_agent(self):
+        def fake_chat(profile, messages, tools=None, **kwargs):
+            return (
+                {"role": "assistant", "content": "ответ"},
+                {
+                    "prompt_tokens": 7,
+                    "completion_tokens": 3,
+                    "total_tokens": 10,
+                    "duration_ms": 42.5,
+                    "finish_reason": "stop",
+                    "timings": {
+                        "predicted_ms": 30.0,
+                        "predicted_per_second": 100.0,
+                    },
+                },
+            )
+
+        def fake_run_agent(
+            profile, messages, tools=None, run_tool=None, **kwargs
+        ):
+            return agent_run_agent(
+                profile,
+                messages,
+                tools,
+                run_tool,
+                chat_fn=fake_chat,
+                **kwargs,
+            )
+
+        return fake_run_agent
+
+    def _assert_metrics(self, path: Path) -> None:
+        records = [
+            json.loads(line)
+            for line in path.read_text(encoding="utf-8").splitlines()
+        ]
+        messages = [record for record in records if record["type"] == "message"]
+        self.assertEqual(
+            [record["message"]["role"] for record in messages],
+            ["user", "assistant"],
+        )
+        for record in messages:
+            self.assertIsInstance(record.get("at"), str)
+            self.assertIn("T", record["at"])
+            self.assertNotIn("at", record["message"])
+        self.assertLessEqual(messages[0]["at"], messages[1]["at"])
+        calls = [
+            record for record in records if record["type"] == "llm_call"
+        ]
+        self.assertEqual(len(calls), 1)
+        call = calls[0]
+        self.assertIn("T", call["at"])
+        self.assertEqual(call["duration_ms"], 42.5)
+        self.assertEqual(call["finish_reason"], "stop")
+        self.assertEqual(
+            call["usage"],
+            {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10},
+        )
+        self.assertEqual(
+            call["timings"],
+            {"predicted_ms": 30.0, "predicted_per_second": 100.0},
+        )
+        self.assertNotIn("content", call)
+
+    def test_repl_writes_at_and_llm_call(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            profile = Profile(name="test")
+            config = Config(
+                default_profile="test",
+                session_dir=workspace / "sessions",
+                profiles={"test": profile},
+            )
+            ui = self._ui()
+            with patch(
+                "mico.__main__._enable_utf8_input", return_value=None
+            ), patch(
+                "mico.__main__._read_line_for_ui",
+                side_effect=[("привет", None), ("/exit", None)],
+            ), patch(
+                "mico.__main__.run_agent",
+                side_effect=self._fake_run_agent(),
+            ), redirect_stdout(io.StringIO()):
+                result = _run_repl(
+                    profile,
+                    config,
+                    workspace,
+                    False,
+                    [],
+                    ToolContext(workspace),
+                    {},
+                    ui,
+                )
+            self.assertEqual(result, 0)
+            files = list(config.session_dir.glob("*.jsonl"))
+            self.assertEqual(len(files), 1)
+            self._assert_metrics(files[0])
+
+    def test_run_once_writes_at_and_llm_call(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            profile = Profile(name="test")
+            ui = self._ui()
+            with patch(
+                "mico.__main__.run_agent",
+                side_effect=self._fake_run_agent(),
+            ), redirect_stdout(io.StringIO()):
+                code = _run_once(
+                    profile,
+                    "привет",
+                    False,
+                    workspace,
+                    [],
+                    ToolContext(workspace),
+                    {},
+                    ui,
+                    session_dir=workspace / "sessions",
+                )
+            self.assertEqual(code, 0)
+            files = list((workspace / "sessions").glob("*.jsonl"))
+            self.assertEqual(len(files), 1)
+            self._assert_metrics(files[0])
 
 
 if __name__ == "__main__":

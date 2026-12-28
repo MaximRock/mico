@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import secrets
 import tempfile
@@ -11,6 +12,10 @@ from pathlib import Path
 from .config import Profile
 
 NAME_LIMIT = 60
+LLM_CALL_TEXT_LIMIT = 64
+LLM_CALL_ERROR_LIMIT = 500
+LLM_CALL_KEY_LIMIT = 64
+LLM_CALL_NUMERIC_LIMIT = 64
 
 
 class SessionError(Exception):
@@ -33,6 +38,10 @@ class Session:
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
 
 def _new_id() -> str:
@@ -157,17 +166,133 @@ def create_session(session_dir: Path, workspace: Path, profile: Profile) -> Sess
     return session
 
 
-def append_message(session: Session, message: dict) -> None:
-    line = json.dumps(
-        {"type": "message", "message": message},
-        ensure_ascii=False,
-    )
+def append_message(
+    session: Session,
+    message: dict,
+    at: str | None = None,
+    meta: dict | None = None,
+) -> None:
+    if at is not None and (
+        not isinstance(at, str)
+        or not at.strip()
+        or len(at) > LLM_CALL_TEXT_LIMIT
+    ):
+        raise SessionError("Поле at сообщения должно быть строкой ISO UTC.")
+    if meta is not None and not isinstance(meta, dict):
+        raise SessionError("Поле meta сообщения должно быть объектом.")
+    event: dict = {"type": "message", "message": message}
+    if at is not None:
+        event["at"] = at
+    if meta is not None:
+        event["meta"] = meta
+    line = json.dumps(event, ensure_ascii=False)
     try:
         with session.path.open("a", encoding="utf-8") as handle:
             handle.write(line + "\n")
     except OSError as error:
         raise SessionError(f"Не могу записать сессию {session.path}: {error}") from error
     session.messages.append(message)
+
+
+def _numeric_fields(value: object, field_name: str) -> dict[str, int | float]:
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise SessionError(
+            f"В llm_call поле {field_name} должно быть объектом."
+        )
+    if len(value) > LLM_CALL_NUMERIC_LIMIT:
+        raise SessionError(f"В llm_call поле {field_name} слишком большое.")
+    result: dict[str, int | float] = {}
+    for key, item in value.items():
+        if (
+            not isinstance(key, str)
+            or not key
+            or len(key) > LLM_CALL_KEY_LIMIT
+        ):
+            raise SessionError(
+                f"В llm_call поле {field_name}: некорректный ключ."
+            )
+        if (
+            isinstance(item, bool)
+            or not isinstance(item, (int, float))
+            or (isinstance(item, float) and not math.isfinite(item))
+        ):
+            raise SessionError(
+                f"В llm_call поле {field_name}.{key} должно быть числом."
+            )
+        result[key] = item
+    return result
+
+
+def append_llm_call(session: Session, event: dict) -> None:
+    if not isinstance(event, dict):
+        raise SessionError("Событие llm_call должно быть объектом.")
+    at = event.get("at")
+    if (
+        not isinstance(at, str)
+        or not at.strip()
+        or len(at) > LLM_CALL_TEXT_LIMIT
+    ):
+        raise SessionError("В llm_call нужно поле at со временем ISO UTC.")
+    duration_ms = event.get("duration_ms")
+    if (
+        isinstance(duration_ms, bool)
+        or not isinstance(duration_ms, (int, float))
+        or (
+            isinstance(duration_ms, float)
+            and not math.isfinite(duration_ms)
+        )
+        or duration_ms < 0
+    ):
+        raise SessionError(
+            "В llm_call поле duration_ms должно быть числом >= 0."
+        )
+    finish_reason = event.get("finish_reason")
+    if finish_reason is not None and (
+        not isinstance(finish_reason, str)
+        or len(finish_reason) > LLM_CALL_TEXT_LIMIT
+    ):
+        raise SessionError(
+            "В llm_call поле finish_reason должно быть строкой или null."
+        )
+    purpose = event.get("purpose", "agent")
+    if (
+        not isinstance(purpose, str)
+        or not purpose.strip()
+        or len(purpose) > LLM_CALL_TEXT_LIMIT
+    ):
+        raise SessionError(
+            "В llm_call поле purpose должно быть непустой строкой."
+        )
+    error = event.get("error")
+    if error is not None and (
+        not isinstance(error, str) or len(error) > LLM_CALL_ERROR_LIMIT
+    ):
+        raise SessionError(
+            "В llm_call поле error должно быть строкой "
+            f"до {LLM_CALL_ERROR_LIMIT} символов или null."
+        )
+    usage = _numeric_fields(event.get("usage"), "usage")
+    timings = _numeric_fields(event.get("timings"), "timings")
+    record = {
+        "type": "llm_call",
+        "at": at,
+        "duration_ms": duration_ms,
+        "finish_reason": finish_reason,
+        "purpose": purpose,
+        "error": error,
+        "usage": usage,
+        "timings": timings,
+    }
+    line = json.dumps(record, ensure_ascii=False)
+    try:
+        with session.path.open("a", encoding="utf-8") as handle:
+            handle.write(line + "\n")
+    except OSError as error:
+        raise SessionError(
+            f"Не могу записать сессию {session.path}: {error}"
+        ) from error
 
 
 def append_chronicle(session: Session, text: str, covers: int) -> None:

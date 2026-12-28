@@ -62,6 +62,81 @@ class TestChat(unittest.TestCase):
         self.assertEqual(message, {"content": "ok"})
         self.assertEqual(usage["completion_tokens"], 20)
         self.assertEqual(usage["predicted_ms"], 500.0)
+        self.assertEqual(usage["timings"], {"prompt_ms": 100.0, "predicted_ms": 500.0})
+
+    def test_duration_ms_measures_request(self) -> None:
+        response = _Response(
+            {
+                "choices": [{"message": {"content": "ok"}}],
+                "usage": {"prompt_tokens": 10},
+            }
+        )
+        with (
+            patch("mico.llm._request", return_value=response),
+            patch("mico.llm.time.monotonic", side_effect=[100.0, 100.25]),
+        ):
+            _, usage = chat(
+                Profile(name="strata", model="qwen4-35b-a3b-compact"),
+                [{"role": "user", "content": "hi"}],
+            )
+        self.assertEqual(usage["duration_ms"], 250.0)
+
+    def test_timings_and_usage_keep_only_numbers(self) -> None:
+        response = _Response(
+            {
+                "choices": [{"message": {"content": "ok"}}],
+                "usage": {
+                    "prompt_tokens": 10,
+                    "completion_tokens": 20,
+                    "prompt_tokens_details": {"cached_tokens": 0},
+                    "flag": True,
+                },
+                "timings": {
+                    "prompt_n": 10,
+                    "prompt_ms": 12.5,
+                    "predicted_per_second": 40.0,
+                    "cache_n": 0,
+                    "ok": True,
+                    "note": "x",
+                    "none": None,
+                },
+            }
+        )
+        with patch("mico.llm._request", return_value=response):
+            _, usage = chat(
+                Profile(name="strata", model="qwen4-35b-a3b-compact"),
+                [{"role": "user", "content": "hi"}],
+            )
+        self.assertEqual(usage["prompt_tokens"], 10)
+        self.assertEqual(usage["completion_tokens"], 20)
+        self.assertNotIn("prompt_tokens_details", usage)
+        self.assertNotIn("flag", usage)
+        self.assertEqual(
+            usage["timings"],
+            {
+                "prompt_n": 10,
+                "prompt_ms": 12.5,
+                "predicted_per_second": 40.0,
+                "cache_n": 0,
+            },
+        )
+
+    def test_no_timings_is_ok(self) -> None:
+        response = _Response(
+            {
+                "choices": [{"message": {"content": "ok"}}],
+                "usage": {"prompt_tokens": 10},
+            }
+        )
+        with patch("mico.llm._request", return_value=response):
+            message, usage = chat(
+                Profile(name="strata", model="qwen4-35b-a3b-compact"),
+                [{"role": "user", "content": "hi"}],
+            )
+        self.assertEqual(message, {"content": "ok"})
+        self.assertEqual(usage["timings"], {})
+        self.assertIsInstance(usage["duration_ms"], float)
+        self.assertGreaterEqual(usage["duration_ms"], 0.0)
 
     def test_finish_reason_in_usage(self) -> None:
         response = _Response(

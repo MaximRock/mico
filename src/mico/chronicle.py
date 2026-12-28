@@ -3,10 +3,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Callable
 
+from .agent import _call_record
 from .config import Profile
 from .context import estimate_messages, estimate_tokens, truncate_output
 from .llm import chat
 from .memory import latest_plan_path, recent_paths
+from .session import LLM_CALL_ERROR_LIMIT, utc_now
 
 ChatFn = Callable[..., tuple[dict, dict]]
 
@@ -38,6 +40,7 @@ class CompactionResult:
     kept_messages: list[dict]
     dropped_messages: list[dict]
     used_fallback: bool
+    call: dict | None = None
 
 
 def _turn_list(messages: list[dict]) -> list[list[dict]]:
@@ -214,6 +217,14 @@ def fallback_chronicle(previous_chronicle: str, old_messages: list[dict]) -> str
     return "\n".join(parts)
 
 
+def _error_text(error: Exception) -> str:
+    message = " ".join(str(error).split())
+    text = f"{type(error).__name__}: {message}" if message else type(error).__name__
+    if len(text) > LLM_CALL_ERROR_LIMIT:
+        text = text[: LLM_CALL_ERROR_LIMIT - 1].rstrip() + "…"
+    return text
+
+
 def compact_history(
     profile: Profile,
     messages: list[dict],
@@ -230,6 +241,8 @@ def compact_history(
         return None
     request = summary_messages(profile, previous_chronicle, old)
     chronicle: str | None = None
+    call_at = utc_now()
+    call_error: str | None = None
     try:
         response, response_usage = chat_fn(
             profile,
@@ -237,9 +250,16 @@ def compact_history(
             None,
             max_tokens=CHRONICLE_MAX_TOKENS,
         )
-    except Exception:
+    except Exception as error:
         response = None
         response_usage = {}
+        call_error = _error_text(error)
+    call = _call_record(
+        call_at,
+        response_usage,
+        purpose="chronicle",
+        error=call_error,
+    )
     if isinstance(response, dict):
         if not (
             isinstance(response_usage, dict)
@@ -254,4 +274,5 @@ def compact_history(
         kept_messages=[*system, *recent],
         dropped_messages=old,
         used_fallback=used_fallback,
+        call=call,
     )

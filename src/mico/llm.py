@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+import time
 from typing import Any
 
 import requests
@@ -52,6 +54,24 @@ def _request(
         ) from error
     except requests.exceptions.RequestException as error:
         raise LLMError(f"Ошибка запроса к серверу: {error}") from error
+
+
+def _is_number(value: Any) -> bool:
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return True
+    return isinstance(value, float) and math.isfinite(value)
+
+
+def _numeric_fields(data: Any) -> dict[str, int | float]:
+    if not isinstance(data, dict):
+        return {}
+    return {
+        str(key): value
+        for key, value in data.items()
+        if _is_number(value)
+    }
 
 
 def _decode(response: requests.Response) -> Any:
@@ -162,7 +182,9 @@ def chat(
         body["tools"] = tools
         body["parallel_tool_calls"] = False
         body["tool_choice"] = tool_choice or "auto"
+    started = time.monotonic()
     response = _request("POST", f"{api}/chat/completions", profile, body)
+    duration_ms = round((time.monotonic() - started) * 1000, 1)
     if response.status_code != 200:
         _raise_http_error(response)
     data = _decode(response)
@@ -183,16 +205,13 @@ def chat(
         for key, value in message.items()
         if key not in ("reasoning_content", "reasoning")
     }
-    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
-    timings = data.get("timings")
-    if isinstance(timings, dict):
-        predicted_ms = timings.get("predicted_ms")
-        if (
-            isinstance(predicted_ms, (int, float))
-            and not isinstance(predicted_ms, bool)
-            and predicted_ms > 0
-        ):
-            usage = {**usage, "predicted_ms": float(predicted_ms)}
+    usage = _numeric_fields(data.get("usage"))
+    timings = _numeric_fields(data.get("timings"))
+    predicted_ms = timings.get("predicted_ms")
+    if isinstance(predicted_ms, (int, float)) and predicted_ms > 0:
+        usage["predicted_ms"] = float(predicted_ms)
     if isinstance(finish_reason, str) and finish_reason:
-        usage = {**usage, "finish_reason": finish_reason}
+        usage["finish_reason"] = finish_reason
+    usage["duration_ms"] = duration_ms
+    usage["timings"] = timings
     return message, usage

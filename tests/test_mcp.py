@@ -533,6 +533,7 @@ class TestMainMCP(unittest.TestCase):
                 context,
                 registry,
                 ui,
+                session_dir=None,
             ):
                 captured["registry"] = registry
                 captured["context"] = context

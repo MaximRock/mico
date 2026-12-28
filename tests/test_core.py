@@ -10,6 +10,7 @@ from mico.config import Profile
 from mico.context import estimate_messages, estimate_tokens, trim, truncate_output
 from mico.session import (
     SessionError,
+    append_llm_call,
     append_message,
     check_workspace,
     clear_session_name,
@@ -411,6 +412,7 @@ class TestAgent(unittest.TestCase):
         result = run_agent(PROFILE, messages, chat_fn=chat_fn)
         self.assertEqual(result.answer, "короткий ответ")
         self.assertEqual(len(calls), 2)
+        self.assertEqual(len(result.calls), 2)
         self.assertIn("Ответь короче", calls[1]["messages"][-1]["content"])
         self.assertEqual(result.messages[-1]["content"], "короткий ответ")
         self.assertNotIn(
@@ -420,6 +422,80 @@ class TestAgent(unittest.TestCase):
                 for message in result.messages
                 if message.get("role") == "assistant"
             ],
+        )
+
+    def test_result_collects_metrics_for_each_call(self):
+        first_usage = {
+            "prompt_tokens": 10,
+            "completion_tokens": 0,
+            "total_tokens": 10,
+            "predicted_ms": 1.0,
+            "duration_ms": 123.4,
+            "finish_reason": "length",
+            "timings": {
+                "prompt_n": 10,
+                "prompt_ms": 20.5,
+                "predicted_ms": 1.0,
+            },
+        }
+        second_usage = {
+            "prompt_tokens": 12,
+            "completion_tokens": 5,
+            "total_tokens": 17,
+            "duration_ms": 250.0,
+            "finish_reason": "stop",
+            "timings": {"prompt_n": 12, "predicted_n": 5},
+        }
+        chat_fn, _ = make_chat(
+            [
+                ({"role": "assistant", "content": ""}, first_usage),
+                ({"role": "assistant", "content": "готово"}, second_usage),
+            ]
+        )
+        result = run_agent(
+            PROFILE,
+            [{"role": "user", "content": "привет"}],
+            chat_fn=chat_fn,
+        )
+        self.assertEqual(result.answer, "готово")
+        self.assertEqual(len(result.calls), 2)
+        first, second = result.calls
+        self.assertTrue(first["at"].endswith("+00:00"))
+        self.assertEqual(first["duration_ms"], 123.4)
+        self.assertEqual(first["finish_reason"], "length")
+        self.assertEqual(first["purpose"], "agent")
+        self.assertIsNone(first["error"])
+        self.assertEqual(
+            first["usage"],
+            {"prompt_tokens": 10, "completion_tokens": 0, "total_tokens": 10},
+        )
+        self.assertEqual(
+            first["timings"],
+            {"prompt_n": 10, "prompt_ms": 20.5, "predicted_ms": 1.0},
+        )
+        self.assertEqual(second["duration_ms"], 250.0)
+        self.assertEqual(second["finish_reason"], "stop")
+        self.assertEqual(
+            second["usage"],
+            {"prompt_tokens": 12, "completion_tokens": 5, "total_tokens": 17},
+        )
+        self.assertEqual(second["timings"], {"prompt_n": 12, "predicted_n": 5})
+
+    def test_call_metrics_defaults_without_timings(self):
+        chat_fn, _ = make_chat([plain("ok")])
+        result = run_agent(
+            PROFILE,
+            [{"role": "user", "content": "привет"}],
+            chat_fn=chat_fn,
+        )
+        self.assertEqual(len(result.calls), 1)
+        call = result.calls[0]
+        self.assertEqual(call["duration_ms"], 0.0)
+        self.assertEqual(call["finish_reason"], None)
+        self.assertEqual(call["timings"], {})
+        self.assertEqual(
+            call["usage"],
+            {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
         )
 
     def test_empty_final_twice_raises_without_saving_empty(self):
@@ -479,6 +555,7 @@ class TestAgent(unittest.TestCase):
         self.assertEqual(result.reason, "max_steps")
         self.assertEqual(result.answer, "итог")
         self.assertEqual(len(calls), 3)
+        self.assertEqual(len(result.calls), 3)
 
     def test_tool_call_then_final(self):
         chat_fn, _ = make_chat(
@@ -752,6 +829,206 @@ class TestSession(unittest.TestCase):
             handle.write("{bad\n")
         loaded = load_session(session.path)
         self.assertEqual(len(loaded.messages), 1)
+
+    def test_old_jsonl_without_at_reads(self):
+        old_path = self.directory / "old.jsonl"
+        old_path.parent.mkdir(parents=True, exist_ok=True)
+        old_path.write_text(
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "type": "meta",
+                            "id": "old",
+                            "created_at": "2026-01-01T00:00:00+00:00",
+                            "workspace": str(self.workspace),
+                            "profile": "test",
+                            "model": "",
+                        },
+                        ensure_ascii=False,
+                    ),
+                    json.dumps(
+                        {
+                            "type": "message",
+                            "message": {"role": "user", "content": "старый"},
+                        },
+                        ensure_ascii=False,
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        loaded = load_session(old_path)
+        self.assertEqual(
+            loaded.messages,
+            [{"role": "user", "content": "старый"}],
+        )
+
+    def test_message_at_and_meta_roundtrip(self):
+        session = create_session(self.directory, self.workspace, PROFILE)
+        at = "2026-12-28T10:00:00.000+00:00"
+        append_message(
+            session,
+            {"role": "user", "content": "привет"},
+            at=at,
+            meta={"source": "test"},
+        )
+        record = json.loads(
+            session.path.read_text(encoding="utf-8").splitlines()[-1]
+        )
+        self.assertEqual(
+            record,
+            {
+                "type": "message",
+                "message": {"role": "user", "content": "привет"},
+                "at": at,
+                "meta": {"source": "test"},
+            },
+        )
+        loaded = load_session(session.path)
+        self.assertEqual(loaded.messages, [record["message"]])
+
+    def test_append_llm_call_and_load_ignores_it(self):
+        session = create_session(self.directory, self.workspace, PROFILE)
+        append_message(session, {"role": "user", "content": "привет"})
+        event = {
+            "at": "2026-12-28T10:00:00.000+00:00",
+            "duration_ms": 123.4,
+            "finish_reason": "stop",
+            "usage": {
+                "prompt_tokens": 10,
+                "completion_tokens": 5,
+                "total_tokens": 15,
+            },
+            "timings": {"prompt_n": 10, "predicted_ms": 50.5},
+            "text": "секрет",
+        }
+        append_llm_call(session, event)
+        append_llm_call(
+            session,
+            {
+                "at": "2026-12-28T10:00:01.000+00:00",
+                "duration_ms": 0,
+                "finish_reason": None,
+            },
+        )
+        append_message(
+            session,
+            {"role": "assistant", "content": "ответ"},
+            at="2026-12-28T10:00:02.000+00:00",
+        )
+        lines = session.path.read_text(encoding="utf-8").splitlines()
+        self.assertNotIn("секрет", "\n".join(lines))
+        first = json.loads(lines[2])
+        self.assertEqual(
+            first,
+            {
+                "type": "llm_call",
+                "at": "2026-12-28T10:00:00.000+00:00",
+                "duration_ms": 123.4,
+                "finish_reason": "stop",
+                "purpose": "agent",
+                "error": None,
+                "usage": {
+                    "prompt_tokens": 10,
+                    "completion_tokens": 5,
+                    "total_tokens": 15,
+                },
+                "timings": {"prompt_n": 10, "predicted_ms": 50.5},
+            },
+        )
+        second = json.loads(lines[3])
+        self.assertIsNone(second["finish_reason"])
+        self.assertEqual(second["purpose"], "agent")
+        self.assertIsNone(second["error"])
+        self.assertEqual(second["usage"], {})
+        self.assertEqual(second["timings"], {})
+        loaded = load_session(session.path)
+        self.assertEqual(
+            [message["content"] for message in loaded.messages],
+            ["привет", "ответ"],
+        )
+
+    def test_append_llm_call_rejects_bad_types(self):
+        session = create_session(self.directory, self.workspace, PROFILE)
+        baseline = session.path.read_text(encoding="utf-8").splitlines()
+        good = {
+            "at": "2026-12-28T10:00:00.000+00:00",
+            "duration_ms": 1.0,
+            "finish_reason": "stop",
+            "usage": {"prompt_tokens": 1},
+            "timings": {"prompt_n": 1},
+        }
+        cases = [
+            ("not dict", "x"),
+            ("empty at", {**good, "at": ""}),
+            ("numeric at", {**good, "at": 1}),
+            ("text duration", {**good, "duration_ms": "1"}),
+            ("bool duration", {**good, "duration_ms": True}),
+            ("negative duration", {**good, "duration_ms": -1}),
+            ("numeric finish", {**good, "finish_reason": 3}),
+            ("list usage", {**good, "usage": []}),
+            ("bool usage", {**good, "usage": {"prompt_tokens": True}}),
+            ("nested usage", {**good, "usage": {"prompt_tokens": {"a": 1}}}),
+            ("text timings", {**good, "timings": {"prompt_n": "10"}}),
+            (
+                "too many timings",
+                {**good, "timings": {f"k{i}": i for i in range(65)}},
+            ),
+            ("empty purpose", {**good, "purpose": " "}),
+            ("numeric purpose", {**good, "purpose": 1}),
+            ("long purpose", {**good, "purpose": "x" * 65}),
+            ("numeric error", {**good, "error": 1}),
+            ("long error", {**good, "error": "x" * 501}),
+        ]
+        for label, event in cases:
+            with self.subTest(label):
+                with self.assertRaises(SessionError):
+                    append_llm_call(session, event)
+        self.assertEqual(
+            session.path.read_text(encoding="utf-8").splitlines(),
+            baseline,
+        )
+
+    def test_append_llm_call_purpose_and_error(self):
+        session = create_session(self.directory, self.workspace, PROFILE)
+        append_llm_call(
+            session,
+            {
+                "at": "2026-12-28T10:00:00.000+00:00",
+                "duration_ms": 0.0,
+                "finish_reason": None,
+                "purpose": "chronicle",
+                "error": "RuntimeError: сервер недоступен",
+            },
+        )
+        record = json.loads(
+            session.path.read_text(encoding="utf-8").splitlines()[-1]
+        )
+        self.assertEqual(record["purpose"], "chronicle")
+        self.assertEqual(record["error"], "RuntimeError: сервер недоступен")
+        self.assertEqual(record["usage"], {})
+        self.assertEqual(record["timings"], {})
+
+    def test_old_llm_call_without_purpose_reads(self):
+        session = create_session(self.directory, self.workspace, PROFILE)
+        old_record = {
+            "type": "llm_call",
+            "at": "2026-12-28T10:00:00.000+00:00",
+            "duration_ms": 10.0,
+            "finish_reason": "stop",
+            "usage": {"prompt_tokens": 1},
+            "timings": {},
+        }
+        with session.path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(old_record, ensure_ascii=False) + "\n")
+        append_message(session, {"role": "user", "content": "привет"})
+        loaded = load_session(session.path)
+        self.assertEqual(
+            loaded.messages,
+            [{"role": "user", "content": "привет"}],
+        )
 
 
 if __name__ == "__main__":

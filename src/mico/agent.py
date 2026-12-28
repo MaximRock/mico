@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+import math
+from dataclasses import dataclass, field
 from typing import Callable
 
 from .config import Profile
@@ -14,6 +15,7 @@ from .context import (
     truncate_output,
 )
 from .llm import chat
+from .session import utc_now
 
 ChatFn = Callable[..., tuple[dict, dict]]
 ToolRunner = Callable[[str, dict], str]
@@ -50,6 +52,7 @@ class AgentResult:
     usage: dict
     reason: str
     truncated: bool = False
+    calls: list[dict] = field(default_factory=list)
 
 
 def _add_usage(total: dict, usage: dict) -> None:
@@ -57,6 +60,60 @@ def _add_usage(total: dict, usage: dict) -> None:
         value = usage.get(key)
         if isinstance(value, (int, float)):
             total[key] = total.get(key, 0) + value
+
+
+_CALL_USAGE_SKIP = {"duration_ms", "finish_reason", "timings", "predicted_ms"}
+
+
+def _numbers(value: object) -> dict:
+    if not isinstance(value, dict):
+        return {}
+    result: dict = {}
+    for key, item in value.items():
+        if (
+            isinstance(key, str)
+            and isinstance(item, (int, float))
+            and not isinstance(item, bool)
+            and (isinstance(item, int) or math.isfinite(item))
+        ):
+            result[key] = item
+    return result
+
+
+def _call_record(
+    at: str,
+    response_usage: dict,
+    *,
+    purpose: str = "agent",
+    error: str | None = None,
+) -> dict:
+    if not isinstance(response_usage, dict):
+        response_usage = {}
+    usage = {
+        key: value
+        for key, value in _numbers(response_usage).items()
+        if key not in _CALL_USAGE_SKIP
+    }
+    duration_ms = response_usage.get("duration_ms")
+    if (
+        isinstance(duration_ms, bool)
+        or not isinstance(duration_ms, (int, float))
+        or (isinstance(duration_ms, float) and not math.isfinite(duration_ms))
+        or duration_ms < 0
+    ):
+        duration_ms = 0.0
+    finish_reason = response_usage.get("finish_reason")
+    if not isinstance(finish_reason, str) or not finish_reason:
+        finish_reason = None
+    return {
+        "at": at,
+        "duration_ms": duration_ms,
+        "finish_reason": finish_reason,
+        "purpose": purpose,
+        "error": error,
+        "usage": usage,
+        "timings": _numbers(response_usage.get("timings")),
+    }
 
 
 def _tool_message(call_id: str, name: str, content: str) -> dict:
@@ -139,15 +196,26 @@ def run_agent(
     invalid_json = 0
     repeats: dict[str, int] = {}
     usage: dict = {}
+    call_log: list[dict] = []
     forced_reason: str | None = None
     empty_retries = 0
+
+    def ask_model(
+        prepared: list[dict], available_tools: list[dict] | None
+    ) -> tuple[dict, dict]:
+        at = utc_now()
+        response_message, response_usage = chat_fn(
+            profile, prepared, available_tools
+        )
+        call_log.append(_call_record(at, response_usage))
+        _add_usage(usage, response_usage)
+        return response_message, response_usage
 
     while steps < steps_limit:
         steps += 1
         prepared = _check_budget(profile, messages, tools)
-        message, response_usage = chat_fn(profile, prepared, tools)
+        message, response_usage = ask_model(prepared, tools)
         while True:
-            _add_usage(usage, response_usage)
             calls = message.get("tool_calls")
             if calls:
                 break
@@ -169,7 +237,7 @@ def run_agent(
                 empty_retries += 1
                 retry = {"role": "user", "content": RETRY_INSTRUCTION}
                 prepared = _check_budget(profile, messages, tools, extra=retry)
-                message, response_usage = chat_fn(profile, prepared, tools)
+                message, response_usage = ask_model(prepared, tools)
                 continue
             messages.append(message)
             return AgentResult(
@@ -180,6 +248,7 @@ def run_agent(
                 usage,
                 "final",
                 truncated,
+                call_log,
             )
         messages.append(message)
         if tools is None or run_tool is None:
@@ -241,8 +310,7 @@ def run_agent(
     forced_reason = forced_reason or "max_steps"
     final_message = {"role": "user", "content": FINAL_INSTRUCTION}
     prepared = _check_budget(profile, messages, None, extra=final_message)
-    message, response_usage = chat_fn(profile, prepared, None)
-    _add_usage(usage, response_usage)
+    message, response_usage = ask_model(prepared, None)
     content = message.get("content")
     text = content if isinstance(content, str) else ""
     truncated = response_usage.get("finish_reason") == "length"
@@ -252,8 +320,7 @@ def run_agent(
             "content": f"{FINAL_INSTRUCTION}\n{RETRY_INSTRUCTION}",
         }
         prepared = _check_budget(profile, messages, None, extra=final_retry)
-        message, response_usage = chat_fn(profile, prepared, None)
-        _add_usage(usage, response_usage)
+        message, response_usage = ask_model(prepared, None)
         content = message.get("content")
         text = content if isinstance(content, str) else ""
         truncated = response_usage.get("finish_reason") == "length"
@@ -272,4 +339,5 @@ def run_agent(
         usage,
         forced_reason,
         truncated,
+        call_log,
     )
