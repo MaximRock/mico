@@ -63,6 +63,26 @@ class TestChat(unittest.TestCase):
         self.assertEqual(usage["completion_tokens"], 20)
         self.assertEqual(usage["predicted_ms"], 500.0)
 
+    def test_finish_reason_in_usage(self) -> None:
+        response = _Response(
+            {
+                "choices": [
+                    {
+                        "message": {"content": "ok"},
+                        "finish_reason": "length",
+                    }
+                ],
+                "usage": {"prompt_tokens": 10},
+            }
+        )
+        with patch("mico.llm._request", return_value=response):
+            message, usage = chat(
+                Profile(name="strata", model="qwen4-35b-a3b-compact"),
+                [{"role": "user", "content": "hi"}],
+            )
+        self.assertEqual(message, {"content": "ok"})
+        self.assertEqual(usage["finish_reason"], "length")
+
     def test_strata_context_overflow_is_recognized(self) -> None:
         response = _Response(
             {

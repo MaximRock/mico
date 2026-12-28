@@ -66,6 +66,25 @@ class TestPrintAnswer(unittest.TestCase):
         _print_answer({}, {}, False, ui)
         self.assertEqual(output.getvalue(), "[пустой ответ]\n")
 
+    def test_truncated_answer_warns(self):
+        output = io.StringIO()
+        errors = io.StringIO()
+        ui = make_ui(
+            "terminal",
+            "auto",
+            stream=output,
+            err_stream=errors,
+            env={},
+        )
+        _print_answer(
+            {"content": "обрезанный ответ\n", "truncated": True},
+            {},
+            False,
+            ui,
+        )
+        self.assertEqual(output.getvalue(), "обрезанный ответ\n")
+        self.assertIn("обрезан лимитом max_tokens", errors.getvalue())
+
     def test_verbose_shows_tokens_per_second(self):
         output = io.StringIO()
         errors = io.StringIO()
@@ -1543,6 +1562,59 @@ class TestAskMemory(unittest.TestCase):
 
             self.assertIn("Недавние файлы", captured["system"])
             self.assertIn("modules/home-manager.nix", captured["system"])
+
+    def test_ask_puts_latest_plan_and_plan_dir_into_system_note(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            plans = Path(temporary) / "plans"
+            plans.mkdir()
+            profile = Profile(name="test")
+            context = ToolContext(workspace, plan_dir=plans)
+            registry = default_tools()
+            messages = [
+                {"role": "system", "content": system_prompt(workspace)},
+                {"role": "user", "content": "составь план"},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "c1",
+                            "function": {
+                                "name": "write_plan",
+                                "arguments": '{"title": "План", "content": "шаг"}',
+                            },
+                        }
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "c1",
+                    "name": "write_plan",
+                    "content": f"План сохранён: {plans / 'plan.md'}",
+                },
+                {"role": "assistant", "content": "готово"},
+                {"role": "user", "content": "покажи план"},
+            ]
+            captured: dict = {}
+
+            def fake_run_agent(profile, messages, tools=None, run_tool=None, **kwargs):
+                captured["system"] = messages[0]["content"]
+                return AgentResult(messages, "ок", 1, 0, {}, "final")
+
+            with patch("mico.__main__.run_agent", side_effect=fake_run_agent):
+                _ask(
+                    profile,
+                    messages,
+                    tool_schemas(registry),
+                    context,
+                    registry,
+                    self._ui(),
+                )
+
+            self.assertIn("Папка планов mico:", captured["system"])
+            self.assertIn("Последний сохранённый план:", captured["system"])
+            self.assertIn(str(plans / "plan.md"), captured["system"])
 
     def test_ask_does_not_remember_failed_path(self):
         with tempfile.TemporaryDirectory() as temporary:

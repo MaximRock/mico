@@ -143,7 +143,9 @@ def default_profiles() -> dict[str, Profile]:
         "strata-qwen4": Profile(
             name="strata-qwen4",
             base_url="http://127.0.0.1:8080/v1",
-            context=16384,
+            context=65536,
+            input_budget=40000,
+            max_tokens=4096,
             template_kwargs={"enable_thinking": False},
         ),
     }

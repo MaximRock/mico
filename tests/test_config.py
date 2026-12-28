@@ -55,7 +55,9 @@ class TestConfig(unittest.TestCase):
             {"reasoning_effort": 0.0, "enable_thinking": False},
         )
         self.assertEqual(profiles["strata-qwen4"].base_url, "http://127.0.0.1:8080/v1")
-        self.assertEqual(profiles["strata-qwen4"].context, 16384)
+        self.assertEqual(profiles["strata-qwen4"].context, 65536)
+        self.assertEqual(profiles["strata-qwen4"].input_budget, 40000)
+        self.assertEqual(profiles["strata-qwen4"].max_tokens, 4096)
         self.assertFalse(profiles["strata-qwen4"].template_kwargs["enable_thinking"])
 
     def test_merge_custom_profile(self):

@@ -5,7 +5,7 @@ from typing import Any
 
 CHAT_OVERHEAD = 8
 MESSAGE_OVERHEAD = 4
-KEEP_RECENT_TURNS = 3
+KEEP_RECENT_TURNS: int | None = None
 TOOL_RESULT_LIMIT = 6000
 MIN_TOOL_RESULT = 500
 
@@ -114,7 +114,7 @@ def trim(
     messages: list[dict],
     tools: list[dict] | None = None,
     budget: int = 11000,
-    keep_recent_turns: int = KEEP_RECENT_TURNS,
+    keep_recent_turns: int | None = KEEP_RECENT_TURNS,
 ) -> list[dict]:
     system = [message for message in messages if message.get("role") == "system"]
     turns = _turns(messages)
@@ -132,7 +132,10 @@ def trim(
                 current_turn = turn_index
                 break
 
-    start = max(0, current_turn - max(0, keep_recent_turns))
+    if keep_recent_turns is None:
+        start = 0
+    else:
+        start = max(0, current_turn - max(0, keep_recent_turns))
     result = _flatten(system, turns, start)
     if estimate_messages(result, tools) > budget:
         result = _shrink_tool_results(result, tools, budget)

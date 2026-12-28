@@ -27,6 +27,8 @@ class Session:
     created_at: str
     name: str = ""
     messages: list[dict] = field(default_factory=list)
+    chronicle: str = ""
+    chronicle_covers: int = 0
 
 
 def _now() -> str:
@@ -168,6 +170,36 @@ def append_message(session: Session, message: dict) -> None:
     session.messages.append(message)
 
 
+def append_chronicle(session: Session, text: str, covers: int) -> None:
+    if not isinstance(text, str) or not text.strip():
+        raise SessionError("Хроника не должна быть пустой.")
+    if isinstance(covers, bool) or not isinstance(covers, int) or covers < 0:
+        raise SessionError("Число покрытых сообщений должно быть >= 0.")
+    event = {
+        "type": "chronicle",
+        "text": text.strip(),
+        "covers": covers,
+        "updated_at": _now(),
+    }
+    line = json.dumps(event, ensure_ascii=False)
+    try:
+        with session.path.open("a", encoding="utf-8") as handle:
+            handle.write(line + "\n")
+    except OSError as error:
+        raise SessionError(
+            f"Не могу записать сессию {session.path}: {error}"
+        ) from error
+    session.chronicle = text.strip()
+    session.chronicle_covers = covers
+
+
+def restore_messages(session: Session) -> list[dict]:
+    if not session.chronicle:
+        return list(session.messages)
+    covers = max(0, min(session.chronicle_covers, len(session.messages)))
+    return list(session.messages[covers:])
+
+
 def delete_session(session: Session) -> None:
     try:
         session.path.unlink()
@@ -212,6 +244,8 @@ def load_session(path: Path) -> Session:
         raise SessionError(f"Не могу прочитать сессию {path}: {error}") from error
     meta: dict | None = None
     messages: list[dict] = []
+    chronicle = ""
+    chronicle_covers = 0
     for index, line in enumerate(lines):
         if not line.strip():
             continue
@@ -230,6 +264,18 @@ def load_session(path: Path) -> Session:
             message = item.get("message")
             if isinstance(message, dict):
                 messages.append(message)
+        elif item.get("type") == "chronicle":
+            text = item.get("text")
+            covers = item.get("covers")
+            if (
+                isinstance(text, str)
+                and text.strip()
+                and isinstance(covers, int)
+                and not isinstance(covers, bool)
+                and covers >= 0
+            ):
+                chronicle = text.strip()
+                chronicle_covers = covers
     if meta is None:
         raise SessionError(f"Сессия {path}: нет meta-строки")
     return Session(
@@ -241,6 +287,8 @@ def load_session(path: Path) -> Session:
         created_at=str(meta.get("created_at") or ""),
         name=str(meta.get("name") or ""),
         messages=messages,
+        chronicle=chronicle,
+        chronicle_covers=chronicle_covers,
     )
 
 

@@ -8,6 +8,7 @@ RETRIEVAL_LIMIT = 2
 SNIPPET_LIMIT = 300
 MIN_TOKEN = 3
 PATH_TOOLS = {"read_file", "write_file"}
+PLAN_SAVED_PREFIX = "План сохранён:"
 TOKEN_RE = re.compile(r"[a-zа-яё0-9_.\-/]+")
 STOPWORDS = {
     "и",
@@ -176,6 +177,29 @@ def memory_note(paths: list[str]) -> str:
     if not paths:
         return ""
     return "Недавние файлы (точные пути): " + ", ".join(paths) + "."
+
+
+def latest_plan_path(messages: list[dict]) -> str:
+    latest = ""
+    for message in messages:
+        if message.get("role") != "tool" or message.get("name") != "write_plan":
+            continue
+        content = message.get("content")
+        if not isinstance(content, str):
+            continue
+        text = content.strip()
+        if not text.startswith(PLAN_SAVED_PREFIX):
+            continue
+        path = text[len(PLAN_SAVED_PREFIX) :].splitlines()[0].strip()
+        if path:
+            latest = path
+    return latest
+
+
+def plan_note(path: str) -> str:
+    if not path:
+        return ""
+    return f"Последний сохранённый план: {path}."
 
 
 def retrieval_note(

@@ -27,6 +27,10 @@ FINAL_INSTRUCTION = (
     "Не вызывай инструменты и не пиши <tool_call>. "
     "Дай короткий финальный ответ по уже полученной информации."
 )
+RETRY_INSTRUCTION = (
+    "Ответ получился пустым или обрезан лимитом длины. "
+    "Ответь короче, без длинных рассуждений и без повторения уже сказанного."
+)
 
 
 class AgentError(Exception):
@@ -45,6 +49,7 @@ class AgentResult:
     tool_calls: int
     usage: dict
     reason: str
+    truncated: bool = False
 
 
 def _add_usage(total: dict, usage: dict) -> None:
@@ -135,23 +140,46 @@ def run_agent(
     repeats: dict[str, int] = {}
     usage: dict = {}
     forced_reason: str | None = None
+    empty_retries = 0
 
     while steps < steps_limit:
         steps += 1
         prepared = _check_budget(profile, messages, tools)
         message, response_usage = chat_fn(profile, prepared, tools)
-        _add_usage(usage, response_usage)
-        calls = message.get("tool_calls")
-        if not calls:
-            messages.append(message)
+        while True:
+            _add_usage(usage, response_usage)
+            calls = message.get("tool_calls")
+            if calls:
+                break
             content = message.get("content")
+            text = content if isinstance(content, str) else ""
+            finish_reason = response_usage.get("finish_reason")
+            truncated = finish_reason == "length"
+            if not text.strip():
+                if empty_retries >= 1:
+                    detail = (
+                        " (ответ обрезан лимитом max_tokens)"
+                        if truncated
+                        else ""
+                    )
+                    raise AgentError(
+                        f"Модель вернула пустой ответ{detail}. "
+                        "Попробуй повторить запрос или сократить его."
+                    )
+                empty_retries += 1
+                retry = {"role": "user", "content": RETRY_INSTRUCTION}
+                prepared = _check_budget(profile, messages, tools, extra=retry)
+                message, response_usage = chat_fn(profile, prepared, tools)
+                continue
+            messages.append(message)
             return AgentResult(
                 messages,
-                content if isinstance(content, str) else "",
+                text,
                 steps,
                 tool_calls,
                 usage,
                 "final",
+                truncated,
             )
         messages.append(message)
         if tools is None or run_tool is None:
@@ -215,13 +243,33 @@ def run_agent(
     prepared = _check_budget(profile, messages, None, extra=final_message)
     message, response_usage = chat_fn(profile, prepared, None)
     _add_usage(usage, response_usage)
-    messages.append(message)
     content = message.get("content")
+    text = content if isinstance(content, str) else ""
+    truncated = response_usage.get("finish_reason") == "length"
+    if not text.strip():
+        final_retry = {
+            "role": "user",
+            "content": f"{FINAL_INSTRUCTION}\n{RETRY_INSTRUCTION}",
+        }
+        prepared = _check_budget(profile, messages, None, extra=final_retry)
+        message, response_usage = chat_fn(profile, prepared, None)
+        _add_usage(usage, response_usage)
+        content = message.get("content")
+        text = content if isinstance(content, str) else ""
+        truncated = response_usage.get("finish_reason") == "length"
+        if not text.strip():
+            detail = " (ответ обрезан лимитом max_tokens)" if truncated else ""
+            raise AgentError(
+                f"Модель вернула пустой ответ{detail}. "
+                "Попробуй повторить запрос или сократить его."
+            )
+    messages.append(message)
     return AgentResult(
         messages,
-        content if isinstance(content, str) else "",
+        text,
         steps,
         tool_calls,
         usage,
         forced_reason,
+        truncated,
     )

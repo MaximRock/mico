@@ -3,7 +3,13 @@ from __future__ import annotations
 import unittest
 from pathlib import Path
 
-from mico.memory import memory_note, recent_paths, retrieval_note
+from mico.memory import (
+    latest_plan_path,
+    memory_note,
+    plan_note,
+    recent_paths,
+    retrieval_note,
+)
 from mico.tools import system_prompt
 
 
@@ -103,6 +109,41 @@ class TestRecentPaths(unittest.TestCase):
 class TestMemoryNote(unittest.TestCase):
     def test_empty_note_for_no_paths(self):
         self.assertEqual(memory_note([]), "")
+
+    def test_latest_plan_path_returns_last_successful_write_plan(self):
+        messages = [
+            {
+                "role": "tool",
+                "tool_call_id": "1",
+                "name": "write_plan",
+                "content": "План сохранён: /tmp/plans/first.md",
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "2",
+                "name": "write_plan",
+                "content": "Ошибка инструмента: не могу создать план",
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "3",
+                "name": "write_plan",
+                "content": "План сохранён: /tmp/plans/second.md\nещё строка",
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "4",
+                "name": "read_file",
+                "content": "1  текст",
+            },
+        ]
+        self.assertEqual(latest_plan_path(messages), "/tmp/plans/second.md")
+        self.assertEqual(latest_plan_path([]), "")
+        self.assertEqual(
+            plan_note("/tmp/plans/second.md"),
+            "Последний сохранённый план: /tmp/plans/second.md.",
+        )
+        self.assertEqual(plan_note(""), "")
 
     def test_lists_exact_paths(self):
         note = memory_note(["modules/home-manager.nix", "flake.nix"])

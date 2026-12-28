@@ -172,6 +172,7 @@ def chat(
     if not isinstance(choices, list) or not choices:
         raise LLMError("Сервер вернул ответ без choices.")
     first = choices[0]
+    finish_reason = first.get("finish_reason") if isinstance(first, dict) else None
     message = first.get("message") if isinstance(first, dict) else None
     if not isinstance(message, dict):
         raise LLMError("Сервер вернул ответ без message.")
@@ -192,4 +193,6 @@ def chat(
             and predicted_ms > 0
         ):
             usage = {**usage, "predicted_ms": float(predicted_ms)}
+    if isinstance(finish_reason, str) and finish_reason:
+        usage = {**usage, "finish_reason": finish_reason}
     return message, usage

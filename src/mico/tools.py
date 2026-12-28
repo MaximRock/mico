@@ -74,6 +74,7 @@ class ToolContext:
     ssh: SSHSettings = SSHSettings()
     plan_dir: Path | None = None
     approvals: Approvals = field(default_factory=Approvals)
+    chronicle: str = ""
 
 
 @dataclass(frozen=True)
@@ -175,8 +176,18 @@ def _read_file(args: dict, context: ToolContext) -> str:
     return "\n".join(lines) if lines else "(пусто)"
 
 
+def _read_base(context: ToolContext, path: Path) -> Path:
+    if _inside(path, context.workspace):
+        return context.workspace
+    if context.plan_dir is not None:
+        plan_root = context.plan_dir.expanduser().resolve()
+        if _inside(path, plan_root):
+            return plan_root
+    raise ToolError(f"Путь вне рабочей папки и папки планов: {path}")
+
+
 def _list_files(args: dict, context: ToolContext) -> str:
-    path = _resolve_path(context, args.get("path", "."))
+    path = _resolve_read_path(context, args.get("path", "."))
     depth = _as_int(args.get("depth"), "depth", 2)
     if depth is None:
         depth = 2
@@ -184,12 +195,13 @@ def _list_files(args: dict, context: ToolContext) -> str:
         raise ToolError(f"depth должен быть от 1 до {MAX_DEPTH}")
     if not path.exists():
         raise ToolError(f"Папка не найдена: {args.get('path')}")
+    base = _read_base(context, path)
     if path.is_file():
-        return str(path.relative_to(context.workspace))
-    base_depth = 0 if path == context.workspace else len(path.relative_to(context.workspace).parts)
+        return str(path.relative_to(base))
+    base_depth = 0 if path == base else len(path.relative_to(base).parts)
     entries: list[str] = []
     for root, dirs, files in os.walk(path, followlinks=False):
-        rel_root = Path(root).relative_to(context.workspace)
+        rel_root = Path(root).relative_to(base)
         level = len(rel_root.parts) - base_depth
         dirs[:] = sorted(name for name in dirs if name not in SKIP_DIRS)
         if level >= depth:
@@ -909,13 +921,19 @@ def system_prompt(
     web: bool = True,
     agents: str = "",
     ssh: bool = False,
+    chronicle: str = "",
 ) -> str:
     if mode == "plan":
         mode_rule = (
             "Ты в режиме plan: объясняй, показывай и составляй план решения. "
             "Можно читать файлы, запускать только read-only команды через bash "
             "(uname, ls, cat внутри проекта, git status) и сохранять план через "
-            "write_plan. write_plan пишет только в папку планов mico. "
+            "write_plan. write_plan пишет только в папку планов mico (черновик). "
+            "Файлы проекта, включая план проекта (например docs/.../plan.md), "
+            "в plan не изменяй: если просят переписать план проекта — покажи "
+            "готовый текст и напомни переключиться в /mode build. "
+            "Черновик плана можно перечитать через read_file или найти через "
+            "list_files по папке планов mico. "
             "Другие файлы не создавай и не изменяй и не запускай опасные команды: "
             "для этого нужно переключиться в режим build командой /mode build. "
             "Если составляешь план, сохрани его через write_plan, чтобы он не потерялся. "
@@ -938,6 +956,13 @@ def system_prompt(
     agents_rule = ""
     if agents.strip():
         agents_rule = "Правила проекта и пользователя:\n" + agents.strip() + "\n"
+    chronicle_rule = ""
+    if chronicle.strip():
+        chronicle_rule = (
+            "Краткая хроника хода (сжатая старая часть разговора):\n"
+            + chronicle.strip()
+            + "\n"
+        )
     ssh_rule = ""
     if ssh and mode == "plan":
         ssh_rule = (
@@ -966,6 +991,7 @@ def system_prompt(
         + mode_rule
         + web_rule
         + agents_rule
+        + chronicle_rule
         + ssh_rule
         + "Если пользователь просит показать файл или соглашается посмотреть его, "
         "вызови read_file и выведи содержимое целиком в блоке кода, без пересказа. "

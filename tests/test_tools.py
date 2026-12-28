@@ -219,6 +219,8 @@ class TestTools(unittest.TestCase):
         self.assertIn("режиме plan", plan_prompt)
         self.assertIn("read-only", plan_prompt)
         self.assertIn("/mode build", plan_prompt)
+        self.assertIn("план проекта", plan_prompt)
+        self.assertIn("list_files", plan_prompt)
         self.assertNotIn("сразу вызывай инструмент", plan_prompt)
         self.assertIn("режиме build", build_prompt)
         self.assertIn("сразу вызывай инструмент", build_prompt)
@@ -415,6 +417,27 @@ class TestWritePlan(unittest.TestCase):
         self.assertTrue(path.name.endswith("-план-ssh-сервер-3x-ui.md"))
         self.assertNotIn("/", path.name)
         self.assertNotIn("..", path.name)
+
+    def test_list_files_can_list_plan_dir(self):
+        path, _ = self.write()
+        result = run_tool(
+            self.plan_tools,
+            self.plan_context,
+            "list_files",
+            {"path": str(self.plans), "depth": 2},
+        )
+        self.assertIn(path.name, result)
+
+    def test_list_files_rejects_outside_workspace_and_plan_dir(self):
+        other = Path(self.temp.name) / "other"
+        other.mkdir()
+        with self.assertRaisesRegex(ToolError, "вне рабочей папки и папки планов"):
+            run_tool(
+                self.plan_tools,
+                self.plan_context,
+                "list_files",
+                {"path": str(other)},
+            )
 
     def test_unique_names(self):
         first, _ = self.write()

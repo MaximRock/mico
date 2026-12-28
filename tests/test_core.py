@@ -347,21 +347,43 @@ class TestContext(unittest.TestCase):
         self.assertIn("обрезано", result_tool["content"])
         self.assertLessEqual(estimate_messages(result), budget)
 
-    def test_trim_default_keeps_three_complete_turns_and_current(self):
+    def test_trim_default_keeps_more_than_three_turns_when_budget_allows(self):
         system = {"role": "system", "content": "SYS"}
         turns = [
             [
                 {"role": "user", "content": f"вопрос {index}"},
                 {"role": "assistant", "content": f"ответ {index}"},
             ]
-            for index in range(4)
+            for index in range(6)
         ]
         current = {"role": "user", "content": "текущий вопрос"}
+        messages = [system, *[item for turn in turns for item in turn], current]
 
-        result = trim([system, *[item for turn in turns for item in turn], current])
+        result = trim(messages, budget=24000)
+
+        self.assertEqual(result, messages)
+
+    def test_trim_default_drops_oldest_turns_by_budget(self):
+        system = {"role": "system", "content": "SYS"}
+        turns = [
+            [
+                {"role": "user", "content": f"вопрос {index} " + "а" * 300},
+                {"role": "assistant", "content": f"ответ {index} " + "б" * 300},
+            ]
+            for index in range(5)
+        ]
+        current = {"role": "user", "content": "текущий вопрос"}
+        messages = [system, *[item for turn in turns for item in turn], current]
+        keep_last_three = [system, *turns[2][0:2], *turns[3][0:2], *turns[4][0:2], current]
+        budget = estimate_messages(keep_last_three)
+
+        result = trim(messages, budget=budget)
 
         self.assertNotIn(turns[0][0], result)
-        self.assertEqual(result, [system, *turns[1], *turns[2], *turns[3], current])
+        self.assertNotIn(turns[1][0], result)
+        self.assertIn(turns[2][0], result)
+        self.assertIn(turns[4][1], result)
+        self.assertIn(current, result)
 
 
 class TestAgent(unittest.TestCase):
@@ -372,7 +394,91 @@ class TestAgent(unittest.TestCase):
         self.assertEqual(result.answer, "ok")
         self.assertEqual(result.steps, 1)
         self.assertEqual(result.reason, "final")
+        self.assertFalse(result.truncated)
         self.assertEqual(len(calls), 1)
+
+    def test_empty_final_retries_once_and_does_not_save_empty(self):
+        chat_fn, calls = make_chat(
+            [
+                (
+                    {"role": "assistant", "content": ""},
+                    {"finish_reason": "length"},
+                ),
+                plain("короткий ответ"),
+            ]
+        )
+        messages = [{"role": "user", "content": "привет"}]
+        result = run_agent(PROFILE, messages, chat_fn=chat_fn)
+        self.assertEqual(result.answer, "короткий ответ")
+        self.assertEqual(len(calls), 2)
+        self.assertIn("Ответь короче", calls[1]["messages"][-1]["content"])
+        self.assertEqual(result.messages[-1]["content"], "короткий ответ")
+        self.assertNotIn(
+            "",
+            [
+                message.get("content")
+                for message in result.messages
+                if message.get("role") == "assistant"
+            ],
+        )
+
+    def test_empty_final_twice_raises_without_saving_empty(self):
+        chat_fn, calls = make_chat(
+            [
+                (
+                    {"role": "assistant", "content": "   "},
+                    {"finish_reason": "length"},
+                ),
+                (
+                    {"role": "assistant", "content": ""},
+                    {"finish_reason": "length"},
+                ),
+            ]
+        )
+        messages = [{"role": "user", "content": "привет"}]
+        with self.assertRaisesRegex(AgentError, "пустой ответ"):
+            run_agent(PROFILE, messages, chat_fn=chat_fn)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(messages), 1)
+        self.assertEqual(messages[0]["role"], "user")
+
+    def test_length_answer_is_accepted_and_marked_truncated(self):
+        chat_fn, _ = make_chat(
+            [
+                (
+                    {"role": "assistant", "content": "обрезанный ответ"},
+                    {"finish_reason": "length"},
+                )
+            ]
+        )
+        messages = [{"role": "user", "content": "привет"}]
+        result = run_agent(PROFILE, messages, chat_fn=chat_fn)
+        self.assertEqual(result.answer, "обрезанный ответ")
+        self.assertTrue(result.truncated)
+
+    def test_forced_final_empty_retries_once(self):
+        profile = Profile(name="test", input_budget=6000, max_steps=1)
+        chat_fn, calls = make_chat(
+            [
+                with_tool("read_file", {"path": "a"}, "c1"),
+                (
+                    {"role": "assistant", "content": ""},
+                    {"finish_reason": "length"},
+                ),
+                plain("итог"),
+            ]
+        )
+        messages = [{"role": "user", "content": "читай"}]
+        result = run_agent(
+            profile,
+            messages,
+            TOOLS,
+            lambda name, args: "ok",
+            chat_fn=chat_fn,
+        )
+        self.assertEqual(result.reason, "max_steps")
+        self.assertEqual(result.answer, "итог")
+        self.assertEqual(len(calls), 3)
 
     def test_tool_call_then_final(self):
         chat_fn, _ = make_chat(

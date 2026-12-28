@@ -15,6 +15,7 @@ from typing import Callable
 from . import __version__
 from .agent import AgentError, AgentResult, run_agent
 from .agents import load_agents
+from .chronicle import compact_history, should_compact
 from .config import (
     MODES,
     Config,
@@ -33,10 +34,17 @@ from .config import (
 from .context import estimate_messages, estimate_tokens
 from .llm import LLMError, resolve_model
 from .mcp import MCPManager
-from .memory import memory_note, recent_paths, retrieval_note
+from .memory import (
+    latest_plan_path,
+    memory_note,
+    plan_note,
+    recent_paths,
+    retrieval_note,
+)
 from .session import (
     Session,
     SessionError,
+    append_chronicle,
     append_message,
     check_workspace,
     clear_session_name,
@@ -45,6 +53,7 @@ from .session import (
     list_sessions,
     load_session,
     rename_session,
+    restore_messages,
     validate_name,
 )
 from .tools import (
@@ -184,6 +193,8 @@ def _print_answer(
     content = message.get("content")
     if isinstance(content, str) and content.strip():
         ui.assistant(content.strip(), timestamp)
+        if message.get("truncated"):
+            ui.info("Внимание: ответ обрезан лимитом max_tokens.")
     elif message.get("tool_calls"):
         ui.assistant(
             "[модель попросила инструмент, но не дала финального ответа]", timestamp
@@ -421,6 +432,7 @@ def _system_text(context: ToolContext) -> str:
         context.web,
         agents=_agent_text(context),
         ssh=context.ssh.enabled,
+        chronicle=context.chronicle,
     )
 
 
@@ -435,6 +447,11 @@ def _new_messages(context: ToolContext) -> list[dict]:
 
 def _refresh_system(messages: list[dict], context: ToolContext) -> None:
     notes: list[str] = []
+    if context.plan_dir is not None:
+        notes.append(f"Папка планов mico: {context.plan_dir.expanduser()}.")
+    plan = latest_plan_path(messages)
+    if plan:
+        notes.append(plan_note(plan))
     paths = recent_paths(messages)
     if paths:
         notes.append(memory_note(paths))
@@ -456,6 +473,42 @@ def _refresh_system(messages: list[dict], context: ToolContext) -> None:
         messages[0] = prompt
     else:
         messages.insert(0, prompt)
+
+
+def _compact_if_needed(
+    profile: Profile,
+    messages: list[dict],
+    schemas: list[dict],
+    context: ToolContext,
+    session: Session | None,
+    ui: UI,
+) -> ToolContext:
+    if session is None or not should_compact(profile, messages, schemas):
+        return context
+    result = compact_history(
+        profile,
+        messages,
+        schemas,
+        previous_chronicle=context.chronicle,
+    )
+    if result is None:
+        return context
+    covers = session.chronicle_covers + len(result.dropped_messages)
+    try:
+        append_chronicle(session, result.chronicle, covers)
+    except SessionError as error:
+        ui.error(f"Внимание: не могу сохранить хронику: {error}")
+    messages[:] = result.kept_messages
+    new_context = replace(context, chronicle=result.chronicle)
+    _refresh_system(messages, new_context)
+    note = (
+        f"Старая часть чата сжата в хронику "
+        f"({len(result.dropped_messages)} сообщений)."
+    )
+    if result.used_fallback:
+        note += " Использован запасной вариант."
+    ui.info(note)
+    return new_context
 
 
 def _ask(
@@ -508,7 +561,13 @@ def _run_once(
         print(file=ui.stream)
         if ui.theme.style != "box":
             print(ui.message_header("assistant", timestamp), file=ui.stream)
-    _print_answer({"content": result.answer}, result.usage, verbose, ui, timestamp)
+    _print_answer(
+        {"content": result.answer, "truncated": result.truncated},
+        result.usage,
+        verbose,
+        ui,
+        timestamp,
+    )
     if verbose:
         _print_stats(result.steps, result.tool_calls, result.reason, ui)
     return 0
@@ -738,18 +797,20 @@ def _resume(
     except SessionError as error:
         ui.error(f"Ошибка: {error}")
         return None
-    messages[:] = loaded.messages
+    working = restore_messages(loaded)
+    messages[:] = working
+    loaded_context = replace(context, chronicle=loaded.chronicle)
     prompt = {
         "role": "system",
-        "content": _system_text(context),
+        "content": _system_text(loaded_context),
     }
     if messages and messages[0].get("role") == "system":
         messages[0] = prompt
     else:
         messages.insert(0, prompt)
     name = f" ({loaded.name})" if loaded.name else ""
-    print(f"Загружена сессия {loaded.id}{name}: {len(loaded.messages)} сообщений")
-    _print_session_preview(loaded.messages)
+    print(f"Загружена сессия {loaded.id}{name}: {len(working)} сообщений")
+    _print_session_preview(working)
     return loaded
 
 
@@ -963,6 +1024,7 @@ def _run_repl(
         if text == "/new":
             was_auto = context.approvals.auto
             context.approvals.reset()
+            context = replace(context, chronicle="")
             messages[:] = _new_messages(context)
             last_usage = {}
             try:
@@ -979,6 +1041,8 @@ def _run_repl(
             loaded = _resume(config, context, messages, argument, ui, session)
             if loaded is not None:
                 session = loaded
+                context = replace(context, chronicle=loaded.chronicle)
+                _refresh_system(messages, context)
                 last_usage = {}
             continue
         if text == "/delete" or text.startswith("/delete "):
@@ -1068,6 +1132,13 @@ def _run_repl(
 
         session = _ensure_session(session, config, workspace, profile, verbose, ui)
         context.approvals.reset_turn()
+        try:
+            context = _compact_if_needed(
+                profile, messages, schemas, context, session, ui
+            )
+        except KeyboardInterrupt:
+            ui.error("\nСжатие отменено.")
+            continue
         start = len(messages)
         messages.append({"role": "user", "content": text})
         if not ui.plain:
@@ -1095,7 +1166,13 @@ def _run_repl(
             print(file=ui.stream)
             if ui.theme.style != "box":
                 print(ui.message_header("assistant", timestamp), file=ui.stream)
-        _print_answer({"content": result.answer}, result.usage, verbose, ui, timestamp)
+        _print_answer(
+            {"content": result.answer, "truncated": result.truncated},
+            result.usage,
+            verbose,
+            ui,
+            timestamp,
+        )
         if verbose:
             _print_stats(result.steps, result.tool_calls, result.reason, ui)
 
