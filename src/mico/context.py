@@ -3,11 +3,14 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from .config import Profile
+
 CHAT_OVERHEAD = 8
 MESSAGE_OVERHEAD = 4
 KEEP_RECENT_TURNS: int | None = None
 TOOL_RESULT_LIMIT = 6000
 MIN_TOOL_RESULT = 500
+CONTEXT_SAFETY_MARGIN = 500
 
 
 def estimate_tokens(text: Any) -> int:
@@ -32,13 +35,38 @@ def _message_cost(message: dict) -> int:
     return total
 
 
-def estimate_messages(messages: list[dict], tools: list[dict] | None = None) -> int:
+def estimate_messages(
+    messages: list[dict],
+    tools: list[dict] | None = None,
+    actual_prompt_tokens: int | float | None = None,
+) -> int:
     total = CHAT_OVERHEAD
     for message in messages:
         total += _message_cost(message)
     if tools:
         total += estimate_tokens(tools) + CHAT_OVERHEAD
+    if (
+        isinstance(actual_prompt_tokens, (int, float))
+        and not isinstance(actual_prompt_tokens, bool)
+        and actual_prompt_tokens > total
+    ):
+        total = int(actual_prompt_tokens)
     return total
+
+
+def request_reserve(profile: Profile, margin: int = CONTEXT_SAFETY_MARGIN) -> int:
+    return max(0, profile.max_tokens) + max(0, margin)
+
+
+def request_fits(
+    profile: Profile,
+    messages: list[dict],
+    tools: list[dict] | None = None,
+    actual_prompt_tokens: int | float | None = None,
+    margin: int = CONTEXT_SAFETY_MARGIN,
+) -> bool:
+    estimated = estimate_messages(messages, tools, actual_prompt_tokens)
+    return estimated + request_reserve(profile, margin) <= profile.input_budget
 
 
 def truncate_output(text: str, limit: int = TOOL_RESULT_LIMIT) -> str:

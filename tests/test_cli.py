@@ -376,7 +376,9 @@ class TestReplInterrupt(unittest.TestCase):
             seen_messages: list[list[dict]] = []
             calls = 0
 
-            def fake_ask(profile, messages, schemas, context, registry, ui):
+            def fake_ask(
+                profile, messages, schemas, context, registry, ui, **kwargs
+            ):
                 nonlocal calls
                 seen_messages.append(messages)
                 if calls == 0:
@@ -499,7 +501,7 @@ class TestReplCommands(unittest.TestCase):
         return config, profile, ui
 
     def _fake_ask(self, seen: list[list[str]]):
-        def ask(profile, messages, schemas, context, registry, ui):
+        def ask(profile, messages, schemas, context, registry, ui, **kwargs):
             seen.append(
                 [m.get("content") for m in messages if m.get("role") == "user"]
             )
@@ -612,7 +614,7 @@ class TestReplCommands(unittest.TestCase):
             context.approvals.turn_approved = True
             seen: list[bool] = []
 
-            def ask(profile, messages, schemas, ctx, registry, ui):
+            def ask(profile, messages, schemas, ctx, registry, ui, **kwargs):
                 seen.append(ctx.approvals.turn_approved)
                 ctx.approvals.turn_approved = True
                 messages.append({"role": "assistant", "content": "ответ"})
@@ -1453,7 +1455,7 @@ class TestReplCommands(unittest.TestCase):
             config, profile, ui = self._setup(workspace)
             seen: list[tuple[str, list[str], str]] = []
 
-            def ask(profile, messages, schemas, context, registry, ui):
+            def ask(profile, messages, schemas, context, registry, ui, **kwargs):
                 seen.append(
                     (context.mode, sorted(registry), messages[0]["content"])
                 )

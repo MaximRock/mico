@@ -7,7 +7,14 @@ from pathlib import Path
 
 from mico.agent import AgentError, _add_usage, run_agent
 from mico.config import Profile
-from mico.context import estimate_messages, estimate_tokens, trim, truncate_output
+from mico.context import (
+    CONTEXT_SAFETY_MARGIN,
+    estimate_messages,
+    estimate_tokens,
+    request_fits,
+    trim,
+    truncate_output,
+)
 from mico.session import (
     SessionError,
     append_llm_call,
@@ -91,6 +98,44 @@ class TestContext(unittest.TestCase):
     def test_estimate_messages_includes_tools(self):
         messages = [{"role": "user", "content": "x" * 100}]
         self.assertGreater(estimate_messages(messages, TOOLS), estimate_messages(messages))
+
+    def test_estimate_messages_uses_actual_prompt_tokens(self):
+        messages = [{"role": "user", "content": "x" * 100}]
+        estimated = estimate_messages(messages, TOOLS)
+        actual = estimated + 1234
+        self.assertEqual(
+            estimate_messages(messages, TOOLS, actual_prompt_tokens=actual),
+            actual,
+        )
+        self.assertEqual(
+            estimate_messages(messages, TOOLS, actual_prompt_tokens=1),
+            estimated,
+        )
+        self.assertEqual(
+            estimate_messages(
+                messages, TOOLS, actual_prompt_tokens=float(actual)
+            ),
+            actual,
+        )
+
+    def test_request_fits_reserves_max_tokens_and_margin(self):
+        profile = Profile(name="test", input_budget=4000, max_tokens=512)
+        messages = [{"role": "user", "content": "a" * 3000}]
+        self.assertTrue(request_fits(profile, messages))
+        self.assertTrue(
+            request_fits(profile, messages, actual_prompt_tokens=100)
+        )
+        limit = (
+            profile.input_budget - profile.max_tokens - CONTEXT_SAFETY_MARGIN
+        )
+        self.assertTrue(
+            request_fits(profile, messages, actual_prompt_tokens=limit)
+        )
+        self.assertFalse(
+            request_fits(profile, messages, actual_prompt_tokens=limit + 1)
+        )
+        tight = Profile(name="test", input_budget=4000, max_tokens=3000)
+        self.assertFalse(request_fits(tight, messages))
 
     def test_truncate_output(self):
         text = "A" * 1000 + "B" * 1000
@@ -699,6 +744,248 @@ class TestAgent(unittest.TestCase):
         messages = [{"role": "user", "content": "читай"}]
         with self.assertRaisesRegex(AgentError, "не подключены"):
             run_agent(PROFILE, messages, chat_fn=chat_fn)
+
+    def test_before_model_call_compacts_mid_turn_and_resets_usage(self):
+        profile = Profile(name="test", input_budget=4000, max_tokens=512)
+        first = with_tool("read_file", {"path": "a"}, "c1")
+        first = (
+            first[0],
+            {
+                "prompt_tokens": 3500,
+                "completion_tokens": 10,
+                "finish_reason": "tool_calls",
+            },
+        )
+        second = (
+            {"role": "assistant", "content": "готово"},
+            {
+                "prompt_tokens": 900,
+                "completion_tokens": 5,
+                "finish_reason": "stop",
+            },
+        )
+        chat_fn, calls = make_chat([first, second])
+        messages = [
+            {"role": "system", "content": "SYS"},
+            {"role": "user", "content": "старое задание"},
+            {"role": "assistant", "content": "старый ответ"},
+            {"role": "user", "content": "текущее задание"},
+        ]
+        seen: list[tuple[list[dict], dict]] = []
+
+        def before_model_call(current, tools, last_usage):
+            seen.append(([dict(message) for message in current], dict(last_usage)))
+            if last_usage.get("prompt_tokens") == 3500:
+                del current[1:3]
+                return True
+            return False
+
+        result = run_agent(
+            profile,
+            messages,
+            TOOLS,
+            lambda name, arguments: "ok",
+            chat_fn=chat_fn,
+            before_model_call=before_model_call,
+        )
+        self.assertEqual(result.answer, "готово")
+        self.assertEqual(result.steps, 2)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(seen[0][1], {})
+        self.assertEqual(seen[1][1]["prompt_tokens"], 3500)
+        self.assertEqual(seen[1][1]["completion_tokens"], 10)
+        self.assertIn("старое задание", str(calls[0]["messages"]))
+        self.assertNotIn("старое задание", str(calls[1]["messages"]))
+        self.assertIn("текущее задание", str(calls[1]["messages"]))
+        self.assertEqual(result.last_prompt_tokens, 900)
+        self.assertEqual(result.last_completion_tokens, 5)
+
+    def test_progress_extends_steps_and_reaches_final(self):
+        profile = Profile(name="test", input_budget=6000, max_steps=2)
+        chat_fn, calls = make_chat(
+            [
+                with_tool("write_file", {"path": "a", "content": "x"}, "c1"),
+                with_tool("read_file", {"path": "b"}, "c2"),
+                with_tool("write_file", {"path": "c", "content": "y"}, "c3"),
+                plain("готово"),
+            ]
+        )
+        executed: list[str] = []
+
+        def run_tool(name, arguments):
+            executed.append(name)
+            return "ok"
+
+        result = run_agent(
+            profile,
+            [{"role": "user", "content": "сделай"}],
+            TOOLS,
+            run_tool,
+            chat_fn=chat_fn,
+        )
+        self.assertEqual(result.reason, "final")
+        self.assertEqual(result.steps, 4)
+        self.assertEqual(result.tool_calls, 3)
+        self.assertEqual(result.answer, "готово")
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(
+            executed, ["write_file", "read_file", "write_file"]
+        )
+
+    def test_write_plan_progress_extends_steps(self):
+        profile = Profile(name="test", input_budget=6000, max_steps=2)
+        chat_fn, calls = make_chat(
+            [
+                with_tool(
+                    "write_plan", {"title": "План", "content": "шаг"}, "c1"
+                ),
+                with_tool("read_file", {"path": "a"}, "c2"),
+                plain("готово"),
+            ]
+        )
+        executed: list[str] = []
+
+        def run_tool(name, arguments):
+            executed.append(name)
+            return "План сохранён"
+
+        result = run_agent(
+            profile,
+            [{"role": "user", "content": "составь план"}],
+            TOOLS,
+            run_tool,
+            chat_fn=chat_fn,
+        )
+        self.assertEqual(result.reason, "final")
+        self.assertEqual(result.steps, 3)
+        self.assertEqual(result.tool_calls, 2)
+        self.assertEqual(result.answer, "готово")
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(executed, ["write_plan", "read_file"])
+
+    def test_progress_ceiling_stops_and_reports_reason(self):
+        profile = Profile(name="test", input_budget=6000, max_steps=2)
+        responses = [
+            with_tool(
+                "write_file", {"path": f"f{index}", "content": "x"}, f"c{index}"
+            )
+            for index in range(4)
+        ] + [plain("итог")]
+        chat_fn, calls = make_chat(responses)
+        executed: list[str] = []
+
+        def run_tool(name, arguments):
+            executed.append(name)
+            return "ok"
+
+        result = run_agent(
+            profile,
+            [{"role": "user", "content": "пиши"}],
+            TOOLS,
+            run_tool,
+            chat_fn=chat_fn,
+        )
+        self.assertEqual(result.reason, "max_steps_ceiling")
+        self.assertEqual(result.steps, 4)
+        self.assertEqual(result.tool_calls, 4)
+        self.assertEqual(result.answer, "итог")
+        self.assertEqual(len(executed), 4)
+        self.assertEqual(len(calls), 5)
+        self.assertIsNone(calls[-1]["tools"])
+
+    def test_bash_and_failed_write_do_not_extend_steps(self):
+        profile = Profile(name="test", input_budget=6000, max_steps=2)
+        ok_chat, ok_calls = make_chat(
+            [
+                with_tool("bash", {"command": "ls"}, "c1"),
+                with_tool("read_file", {"path": "a"}, "c2"),
+                plain("итог"),
+            ]
+        )
+
+        def run_tool(name, arguments):
+            if name == "bash":
+                return "код: 0\nok"
+            return "ok"
+
+        ok_result = run_agent(
+            profile,
+            [{"role": "user", "content": "посмотри"}],
+            TOOLS,
+            run_tool,
+            chat_fn=ok_chat,
+        )
+        self.assertEqual(ok_result.reason, "max_steps")
+        self.assertEqual(ok_result.steps, 2)
+        self.assertEqual(len(ok_calls), 3)
+
+        fail_chat, fail_calls = make_chat(
+            [
+                with_tool("bash", {"command": "make"}, "c1"),
+                with_tool("read_file", {"path": "a"}, "c2"),
+                plain("итог"),
+            ]
+        )
+
+        def failing_tool(name, arguments):
+            if name == "bash":
+                return "код: 2\nошибка"
+            return "ok"
+
+        failed = run_agent(
+            profile,
+            [{"role": "user", "content": "собери"}],
+            TOOLS,
+            failing_tool,
+            chat_fn=fail_chat,
+        )
+        self.assertEqual(failed.reason, "max_steps")
+        self.assertEqual(failed.steps, 2)
+        self.assertEqual(len(fail_calls), 3)
+
+        write_chat, _ = make_chat(
+            [
+                with_tool("write_file", {"path": "a", "content": "x"}, "c1"),
+                with_tool("write_file", {"path": "b", "content": "y"}, "c2"),
+                plain("итог"),
+            ]
+        )
+
+        def rejected_tool(name, arguments):
+            raise RuntimeError("отказ")
+
+        rejected = run_agent(
+            profile,
+            [{"role": "user", "content": "пиши"}],
+            TOOLS,
+            rejected_tool,
+            chat_fn=write_chat,
+        )
+        self.assertEqual(rejected.reason, "max_steps")
+        self.assertEqual(rejected.steps, 2)
+
+    def test_stale_progress_does_not_extend_steps(self):
+        profile = Profile(name="test", input_budget=6000, max_steps=4)
+        chat_fn, calls = make_chat(
+            [
+                with_tool("write_file", {"path": "a", "content": "x"}, "c1"),
+                with_tool("read_file", {"path": "b"}, "c2"),
+                with_tool("read_file", {"path": "c"}, "c3"),
+                with_tool("read_file", {"path": "d"}, "c4"),
+                plain("итог"),
+            ]
+        )
+        result = run_agent(
+            profile,
+            [{"role": "user", "content": "сделай"}],
+            TOOLS,
+            lambda name, arguments: "ok",
+            chat_fn=chat_fn,
+        )
+        self.assertEqual(result.reason, "max_steps")
+        self.assertEqual(result.steps, 4)
+        self.assertEqual(len(calls), 5)
 
 
 class TestSession(unittest.TestCase):

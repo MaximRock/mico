@@ -8,7 +8,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from mico.__main__ import _compact_if_needed, _run_repl
-from mico.agent import AgentResult
+from mico.agent import AgentResult, run_agent as agent_run_agent
+from mico.agents import load_agents as load_agents_impl
 from mico.chronicle import (
     compact_history,
     fallback_chronicle,
@@ -17,6 +18,11 @@ from mico.chronicle import (
     split_messages,
 )
 from mico.config import Config, Profile
+from mico.context import (
+    CONTEXT_SAFETY_MARGIN,
+    estimate_messages,
+    request_fits,
+)
 from mico.session import (
     append_chronicle,
     append_message,
@@ -24,7 +30,7 @@ from mico.session import (
     load_session,
     restore_messages,
 )
-from mico.tools import ToolContext
+from mico.tools import ToolContext, default_tools
 from mico.ui import UI
 from mico.themes import get_theme
 from mico.tools import system_prompt
@@ -147,6 +153,59 @@ class TestChronicleCompaction(unittest.TestCase):
             {"role": "user", "content": "текущий вопрос"},
         ]
         self.assertTrue(should_compact(profile, messages, []))
+
+    def test_should_compact_uses_actual_prompt_tokens(self):
+        profile = make_profile()
+        messages = [
+            {"role": "system", "content": "SYS"},
+            *make_turns(4),
+            {"role": "user", "content": "текущий вопрос"},
+        ]
+        self.assertLess(estimate_messages(messages, []), 2988)
+        self.assertFalse(should_compact(profile, messages, []))
+        self.assertTrue(
+            should_compact(
+                profile, messages, [], actual_prompt_tokens=3300
+            )
+        )
+        limit = (
+            profile.input_budget - profile.max_tokens - CONTEXT_SAFETY_MARGIN
+        )
+        self.assertFalse(
+            should_compact(
+                profile, messages, [], actual_prompt_tokens=limit
+            )
+        )
+        self.assertTrue(
+            should_compact(
+                profile, messages, [], actual_prompt_tokens=limit + 1
+            )
+        )
+
+    def test_should_compact_reserve_triggers_below_threshold(self):
+        profile = make_profile()
+        old_assistant = {"role": "assistant", "content": "а" * 9000}
+        messages = [
+            {"role": "system", "content": "SYS"},
+            {"role": "user", "content": "старый"},
+            old_assistant,
+            {"role": "user", "content": "сейчас"},
+        ]
+        estimated = estimate_messages(messages, [])
+        self.assertLess(estimated, int(profile.input_budget * 0.80))
+        self.assertFalse(request_fits(profile, messages, []))
+        self.assertTrue(should_compact(profile, messages, []))
+
+    def test_should_compact_false_with_enough_headroom(self):
+        profile = make_profile()
+        messages = [
+            {"role": "system", "content": "SYS"},
+            {"role": "user", "content": "старый"},
+            {"role": "assistant", "content": "а" * 6600},
+            {"role": "user", "content": "сейчас"},
+        ]
+        self.assertTrue(request_fits(profile, messages, []))
+        self.assertFalse(should_compact(profile, messages, []))
 
     def test_split_keeps_complete_recent_turns(self):
         messages = [
@@ -281,9 +340,18 @@ class TestChronicleCompaction(unittest.TestCase):
                 )
                 self.assertIsNotNone(result)
                 self.assertTrue(result.used_fallback)
+                self.assertIsNotNone(result.fallback_reason)
                 self.assertIn("Старое решение", result.chronicle)
                 self.assertIn("важная реплика", result.chronicle)
                 self.assertTrue(result.dropped_messages)
+                self.assertGreater(len(result.calls), 1)
+                self.assertEqual(result.call, result.calls[-1])
+                self.assertTrue(
+                    all(
+                        call["purpose"] == "chronicle"
+                        for call in result.calls
+                    )
+                )
                 self.assertEqual(result.call["purpose"], "chronicle")
                 if fake_chat is failing_chat:
                     self.assertEqual(result.call["duration_ms"], 0.0)
@@ -292,12 +360,12 @@ class TestChronicleCompaction(unittest.TestCase):
                     self.assertEqual(result.call["timings"], {})
                     self.assertIn("RuntimeError", result.call["error"])
                     self.assertIn("сервер недоступен", result.call["error"])
+                elif fake_chat is length_chat:
+                    self.assertEqual(result.call["finish_reason"], "length")
+                    self.assertIn("обрезан", result.call["error"])
                 else:
-                    self.assertIsNone(result.call["error"])
-                    self.assertEqual(
-                        result.call["finish_reason"],
-                        "length" if fake_chat is length_chat else "stop",
-                    )
+                    self.assertEqual(result.call["finish_reason"], "stop")
+                    self.assertIn("разобрать", result.call["error"])
 
     def test_compact_history_error_is_short(self):
         profile = make_profile()
@@ -317,6 +385,158 @@ class TestChronicleCompaction(unittest.TestCase):
         self.assertIn("ValueError:", result.call["error"])
         self.assertLessEqual(len(result.call["error"]), 500)
         self.assertNotIn("\n", result.call["error"])
+
+    def test_compact_history_retries_in_chunks_after_length(self):
+        profile = make_profile()
+        messages = [
+            {"role": "system", "content": "SYS"},
+            *make_turns(6),
+            {"role": "user", "content": "текущий вопрос"},
+        ]
+        calls: list[dict] = []
+        requests: list[str] = []
+
+        def fake_chat(profile, request, tools=None, **kwargs):
+            requests.append(request[1]["content"])
+            calls.append(
+                {
+                    "prompt_tokens": 100,
+                    "completion_tokens": 20,
+                    "duration_ms": 10.0,
+                    "finish_reason": "stop",
+                }
+            )
+            if len(calls) == 1:
+                calls[-1]["finish_reason"] = "length"
+                return (
+                    {"role": "assistant", "content": "## Хроника хода"},
+                    calls[-1],
+                )
+            return (
+                {
+                    "role": "assistant",
+                    "content": (
+                        "## Хроника хода\n### Цель\n"
+                        f"часть {len(calls)}"
+                    ),
+                },
+                calls[-1],
+            )
+
+        result = compact_history(profile, messages, chat_fn=fake_chat)
+        self.assertIsNotNone(result)
+        self.assertFalse(result.used_fallback)
+        self.assertIsNone(result.fallback_reason)
+        self.assertGreater(len(result.calls), 2)
+        self.assertEqual(len(result.calls), len(calls))
+        self.assertEqual(result.calls[0]["finish_reason"], "length")
+        self.assertIn("обрезан", result.calls[0]["error"])
+        self.assertTrue(
+            all(call["error"] is None for call in result.calls[1:])
+        )
+        self.assertTrue(
+            all(
+                call["purpose"] == "chronicle"
+                for call in result.calls
+            )
+        )
+        self.assertIn("часть", result.chronicle)
+        self.assertEqual(result.call, result.calls[-1])
+        self.assertNotIn(requests[0], requests[1:])
+        self.assertTrue(
+            all(len(text) < len(requests[0]) for text in requests[1:])
+        )
+        self.assertTrue(
+            all(
+                first != second
+                for first, second in zip(requests, requests[1:])
+            )
+        )
+        self.assertTrue(
+            any("Прежняя хроника" in text for text in requests[2:])
+        )
+
+    def test_compact_history_single_old_message_falls_back_without_repeat(self):
+        profile = make_profile()
+        old_user = {
+            "role": "user",
+            "content": "старое " + "а" * 6300,
+        }
+        current_user = {"role": "user", "content": "текущий вопрос"}
+        messages = [
+            {"role": "system", "content": "SYS"},
+            old_user,
+            current_user,
+        ]
+        requests: list[list[dict]] = []
+
+        def fake_chat(profile, request, tools=None, **kwargs):
+            requests.append(request)
+            return (
+                {"role": "assistant", "content": "## Хроника хода"},
+                {"finish_reason": "length"},
+            )
+
+        result = compact_history(profile, messages, chat_fn=fake_chat)
+        self.assertIsNotNone(result)
+        self.assertTrue(result.used_fallback)
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(len(result.calls), 1)
+        self.assertEqual(result.dropped_messages, [old_user])
+        self.assertEqual(result.kept_messages[-1], current_user)
+        self.assertEqual(result.calls[0]["purpose"], "chronicle")
+        self.assertIn("обрезан", result.calls[0]["error"])
+        self.assertIn("старое", result.chronicle)
+
+    def test_compact_history_splits_failed_chunk_into_smaller_parts(self):
+        profile = make_profile()
+        messages = [
+            {"role": "system", "content": "SYS"},
+            *make_turns(6),
+            {"role": "user", "content": "текущий вопрос"},
+        ]
+        calls: list[dict] = []
+        requests: list[str] = []
+
+        def fake_chat(profile, request, tools=None, **kwargs):
+            content = request[1]["content"]
+            requests.append(content)
+            if content.count("ПОЛЬЗОВАТЕЛЬ:") > 1:
+                call = {
+                    "prompt_tokens": 100,
+                    "finish_reason": "length",
+                }
+                calls.append(call)
+                return (
+                    {"role": "assistant", "content": "## Хроника хода"},
+                    call,
+                )
+            call = {
+                "prompt_tokens": 100,
+                "finish_reason": "stop",
+            }
+            calls.append(call)
+            return (
+                {
+                    "role": "assistant",
+                    "content": (
+                        "## Хроника хода\n### Цель\n"
+                        f"часть {len(calls)}"
+                    ),
+                },
+                call,
+            )
+
+        result = compact_history(profile, messages, chat_fn=fake_chat)
+        self.assertIsNotNone(result)
+        self.assertFalse(result.used_fallback)
+        self.assertGreater(len(result.calls), 2)
+        self.assertIn("обрезан", result.calls[0]["error"])
+        self.assertLess(
+            min(len(request) for request in requests[1:]),
+            len(requests[0]),
+        )
+        self.assertIn("часть", result.chronicle)
 
     def test_fallback_chronicle_includes_paths(self):
         messages = [
@@ -423,6 +643,109 @@ class TestChronicleCompaction(unittest.TestCase):
             self.assertEqual(call["usage"]["total_tokens"], 120)
             self.assertEqual(call["timings"], {"predicted_ms": 100.0})
 
+    def test_compact_if_needed_writes_all_chronicle_calls_and_prints_notice(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            profile = make_profile()
+            session = create_session(
+                workspace / "sessions", workspace, profile
+            )
+            context = ToolContext(workspace=workspace)
+            ui = make_ui()
+            messages = [
+                {"role": "system", "content": "SYS"},
+                *make_turns(6),
+                {"role": "user", "content": "последний"},
+            ]
+            calls: list[int] = []
+
+            def fake_chat(profile, request, tools=None, **kwargs):
+                calls.append(1)
+                if len(calls) == 1:
+                    return (
+                        {"role": "assistant", "content": "## Хроника хода"},
+                        {
+                            "finish_reason": "length",
+                            "prompt_tokens": 100,
+                        },
+                    )
+                return (
+                    {
+                        "role": "assistant",
+                        "content": (
+                            "## Хроника хода\n### Цель\n"
+                            f"кусок {len(calls)}"
+                        ),
+                    },
+                    {
+                        "finish_reason": "stop",
+                        "prompt_tokens": 100,
+                    },
+                )
+
+            with patch("mico.chronicle.chat", side_effect=fake_chat):
+                new_context = _compact_if_needed(
+                    profile, messages, [], context, session, ui
+                )
+
+            self.assertIn("Сжимаю историю…", ui.err_stream.getvalue())
+            self.assertIn("кусок", new_context.chronicle)
+            records = [
+                json.loads(line)
+                for line in session.path.read_text(
+                    encoding="utf-8"
+                ).splitlines()
+            ]
+            llm_calls = [
+                record for record in records if record["type"] == "llm_call"
+            ]
+            self.assertGreater(len(llm_calls), 1)
+            self.assertEqual(llm_calls[0]["purpose"], "chronicle")
+            self.assertIsNotNone(llm_calls[0]["error"])
+            self.assertTrue(
+                all(
+                    call["purpose"] == "chronicle"
+                    for call in llm_calls
+                )
+            )
+            self.assertTrue(
+                any(call["error"] is None for call in llm_calls)
+            )
+            self.assertEqual(records[-1]["type"], "chronicle")
+            self.assertEqual(records[-1]["text"], new_context.chronicle)
+            self.assertGreater(records[-1]["covers"], 0)
+            self.assertEqual(session.chronicle_covers, records[-1]["covers"])
+
+    def test_compact_if_needed_without_session_still_compacts_memory(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            profile = make_profile()
+            context = ToolContext(workspace=workspace)
+            ui = make_ui()
+            messages = [
+                {"role": "system", "content": "SYS"},
+                *make_turns(6),
+                {"role": "user", "content": "последний"},
+            ]
+
+            def fake_chat(profile, request, tools=None, **kwargs):
+                return (
+                    {
+                        "role": "assistant",
+                        "content": "## Хроника хода\n### Цель\nбез сессии",
+                    },
+                    {"finish_reason": "stop"},
+                )
+
+            with patch("mico.chronicle.chat", side_effect=fake_chat):
+                new_context = _compact_if_needed(
+                    profile, messages, [], context, None, ui
+                )
+
+            self.assertIn("без сессии", new_context.chronicle)
+            self.assertIn("без сессии", messages[0]["content"])
+            self.assertIn("Краткая хроника хода", messages[0]["content"])
+
     def test_compact_if_needed_writes_failed_chronicle_call(self):
         with tempfile.TemporaryDirectory() as temporary:
             workspace = Path(temporary)
@@ -453,14 +776,16 @@ class TestChronicleCompaction(unittest.TestCase):
             calls = [
                 record for record in records if record["type"] == "llm_call"
             ]
-            self.assertEqual(len(calls), 1)
-            self.assertEqual(calls[0]["purpose"], "chronicle")
-            self.assertEqual(calls[0]["usage"], {})
-            self.assertEqual(calls[0]["timings"], {})
-            self.assertIsNone(calls[0]["finish_reason"])
-            self.assertIn("RuntimeError", calls[0]["error"])
-            self.assertIn("сервер недоступен", calls[0]["error"])
-            self.assertIn("chronicle", [record["type"] for record in records])
+            self.assertGreater(len(calls), 1)
+            for call in calls:
+                self.assertEqual(call["purpose"], "chronicle")
+                self.assertEqual(call["usage"], {})
+                self.assertEqual(call["timings"], {})
+                self.assertIsNone(call["finish_reason"])
+                self.assertIn("RuntimeError", call["error"])
+                self.assertIn("сервер недоступен", call["error"])
+            self.assertEqual(records[-1]["type"], "chronicle")
+            self.assertIn("Хроника хода (кратко)", records[-1]["text"])
 
     def test_system_prompt_includes_chronicle(self):
         prompt = system_prompt(
@@ -511,7 +836,7 @@ class TestChronicleRepl(unittest.TestCase):
             )
             seen: list[list[dict]] = []
 
-            def ask(profile, messages, schemas, context, registry, ui):
+            def ask(profile, messages, schemas, context, registry, ui, **kwargs):
                 seen.append([dict(message) for message in messages])
                 answer = "ответ " + "о" * 4500
                 messages.append({"role": "assistant", "content": answer})
@@ -593,7 +918,7 @@ class TestChronicleRepl(unittest.TestCase):
             )
             seen: list[list[dict]] = []
 
-            def ask(profile, messages, schemas, context, registry, ui):
+            def ask(profile, messages, schemas, context, registry, ui, **kwargs):
                 seen.append([dict(message) for message in messages])
                 messages.append({"role": "assistant", "content": "ответ"})
                 return AgentResult(messages, "ответ", 1, 0, {}, "final")
@@ -617,6 +942,209 @@ class TestChronicleRepl(unittest.TestCase):
             ]
             self.assertEqual(user_texts, ["свежее", "новый"])
             self.assertNotIn("старое", user_texts)
+
+    def test_repl_compacts_mid_turn_keeps_task_and_writes_jsonl(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            (workspace / "mico-agents.md").write_text(
+                "Правило: НЕ ТЕРЯТЬ ПРАВИЛА.\n", encoding="utf-8"
+            )
+            (workspace / "note.txt").write_text(
+                "содержимое файла\n", encoding="utf-8"
+            )
+            profile = Profile(
+                name="test",
+                context=16384,
+                input_budget=4000,
+                max_tokens=512,
+                max_steps=4,
+            )
+            config = Config(
+                default_profile="test",
+                session_dir=workspace / "sessions",
+                profiles={"test": profile},
+            )
+            session = create_session(config.session_dir, workspace, profile)
+            for message in make_turns(4, size=750):
+                append_message(session, message)
+
+            errors = io.StringIO()
+            ui = UI(
+                get_theme("terminal"),
+                color=False,
+                plain=True,
+                stream=io.StringIO(),
+                err_stream=errors,
+            )
+            context = ToolContext(workspace=workspace, mode="build")
+            read_file = default_tools("build")["read_file"]
+            registry = {"read_file": read_file}
+            agent_requests: list[list[dict]] = []
+
+            def fake_agent_chat(profile, messages, tools=None, **kwargs):
+                agent_requests.append([dict(message) for message in messages])
+                if len(agent_requests) == 1:
+                    return (
+                        {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "c1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "read_file",
+                                        "arguments": '{"path":"note.txt"}',
+                                    },
+                                }
+                            ],
+                        },
+                        {
+                            "prompt_tokens": 3500,
+                            "completion_tokens": 20,
+                            "total_tokens": 3520,
+                            "finish_reason": "tool_calls",
+                            "duration_ms": 10.0,
+                        },
+                    )
+                return (
+                    {"role": "assistant", "content": "готово"},
+                    {
+                        "prompt_tokens": 1200,
+                        "completion_tokens": 5,
+                        "total_tokens": 1205,
+                        "finish_reason": "stop",
+                        "duration_ms": 5.0,
+                    },
+                )
+
+            chronicle_requests: list[list[dict]] = []
+
+            def fake_chronicle_chat(profile, request, tools=None, **kwargs):
+                chronicle_requests.append(request)
+                return (
+                    {
+                        "role": "assistant",
+                        "content": (
+                            "## Хроника хода\n### Цель\n"
+                            "продолжить новую задачу"
+                        ),
+                    },
+                    {
+                        "prompt_tokens": 500,
+                        "completion_tokens": 30,
+                        "total_tokens": 530,
+                        "finish_reason": "stop",
+                        "duration_ms": 7.0,
+                    },
+                )
+
+            def fake_run_agent(
+                profile, messages, tools=None, run_tool=None, **kwargs
+            ):
+                return agent_run_agent(
+                    profile,
+                    messages,
+                    tools,
+                    run_tool,
+                    chat_fn=fake_agent_chat,
+                    **kwargs,
+                )
+
+            def local_agents(workspace_path, max_bytes):
+                return load_agents_impl(
+                    workspace_path,
+                    max_bytes,
+                    home=workspace / "empty-home",
+                )
+
+            inputs = [
+                (f"/resume {session.id}", None),
+                ("новая задача", None),
+                ("/exit", None),
+            ]
+            with patch(
+                "mico.__main__._enable_utf8_input", return_value=None
+            ), patch(
+                "mico.__main__._read_line_for_ui", side_effect=inputs
+            ), patch(
+                "mico.__main__.load_agents", side_effect=local_agents
+            ), patch(
+                "mico.__main__.run_agent", side_effect=fake_run_agent
+            ), patch(
+                "mico.chronicle.chat", side_effect=fake_chronicle_chat
+            ), patch("sys.stdout", io.StringIO()):
+                code = _run_repl(
+                    profile,
+                    config,
+                    workspace,
+                    False,
+                    [],
+                    context,
+                    registry,
+                    ui,
+                )
+
+            self.assertEqual(code, 0)
+            self.assertEqual(len(agent_requests), 2)
+            self.assertEqual(len(chronicle_requests), 1)
+            self.assertIn("вопрос 0", str(agent_requests[0]))
+            second = agent_requests[1]
+            self.assertNotIn("вопрос 0", str(second))
+            self.assertIn("новая задача", str(second))
+            self.assertIn("содержимое файла", str(second))
+            system_text = second[0]["content"]
+            self.assertIn("НЕ ТЕРЯТЬ ПРАВИЛА", system_text)
+            self.assertIn("Краткая хроника хода", system_text)
+            self.assertIn("продолжить новую задачу", system_text)
+            self.assertIn("Сжимаю историю…", errors.getvalue())
+
+            loaded = load_session(session.path)
+            self.assertEqual(loaded.chronicle_covers, 2)
+            self.assertIn("продолжить новую задачу", loaded.chronicle)
+            restored = restore_messages(loaded)
+            self.assertNotIn("вопрос 0", str(restored))
+            self.assertIn("новая задача", str(restored))
+            records = [
+                json.loads(line)
+                for line in session.path.read_text(
+                    encoding="utf-8"
+                ).splitlines()
+            ]
+            messages = [
+                record for record in records if record["type"] == "message"
+            ]
+            self.assertTrue(
+                all(record.get("at") for record in messages[-4:])
+            )
+            current_users = [
+                record
+                for record in messages
+                if record["message"].get("role") == "user"
+                and record["message"].get("content") == "новая задача"
+            ]
+            self.assertEqual(len(current_users), 1)
+            calls = [
+                record for record in records if record["type"] == "llm_call"
+            ]
+            purposes = [call["purpose"] for call in calls]
+            self.assertIn("chronicle", purposes)
+            self.assertEqual(purposes.count("agent"), 2)
+            self.assertTrue(all(call.get("at") for call in calls))
+            chronicle_calls = [
+                call for call in calls if call["purpose"] == "chronicle"
+            ]
+            self.assertIsNone(chronicle_calls[0]["error"])
+            self.assertEqual(chronicle_calls[0]["finish_reason"], "stop")
+            chronicles = [
+                record for record in records if record["type"] == "chronicle"
+            ]
+            self.assertEqual(len(chronicles), 1)
+            self.assertEqual(chronicles[0]["covers"], 2)
+            self.assertLess(
+                records.index(chronicle_calls[0]),
+                records.index(chronicles[0]),
+            )
 
 
 if __name__ == "__main__":

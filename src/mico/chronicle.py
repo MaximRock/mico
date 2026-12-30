@@ -1,11 +1,16 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable
 
 from .agent import _call_record
 from .config import Profile
-from .context import estimate_messages, estimate_tokens, truncate_output
+from .context import (
+    estimate_messages,
+    estimate_tokens,
+    request_fits,
+    truncate_output,
+)
 from .llm import chat
 from .memory import latest_plan_path, recent_paths
 from .session import LLM_CALL_ERROR_LIMIT, utc_now
@@ -16,6 +21,9 @@ CHRONICLE_THRESHOLD = 0.80
 CHRONICLE_KEEP_TOKENS = 12000
 CHRONICLE_MAX_TOKENS = 1024
 CHRONICLE_MAX_CHARS = 5000
+CHRONICLE_MAX_CALLS = 12
+CHRONICLE_CHUNK_TOKENS = 8000
+CHRONICLE_SPLIT_DEPTH = 3
 CHRONICLE_SYSTEM_PROMPT = (
     "Ты составляешь краткую хронику хода для продолжения работы. "
     "Пиши по-русски, только факты из разговора, ничего не выдумывай. "
@@ -41,6 +49,8 @@ class CompactionResult:
     dropped_messages: list[dict]
     used_fallback: bool
     call: dict | None = None
+    calls: list[dict] = field(default_factory=list)
+    fallback_reason: str | None = None
 
 
 def _turn_list(messages: list[dict]) -> list[list[dict]]:
@@ -89,9 +99,12 @@ def should_compact(
     profile: Profile,
     messages: list[dict],
     tools: list[dict] | None = None,
+    actual_prompt_tokens: int | float | None = None,
 ) -> bool:
-    if estimate_messages(messages, tools) <= int(
-        profile.input_budget * CHRONICLE_THRESHOLD
+    threshold = int(profile.input_budget * CHRONICLE_THRESHOLD)
+    effective = estimate_messages(messages, tools, actual_prompt_tokens)
+    if effective <= threshold and request_fits(
+        profile, messages, tools, actual_prompt_tokens
     ):
         return False
     old, _ = split_messages(messages, keep_tokens_for(profile))
@@ -142,19 +155,23 @@ def _transcript(messages: list[dict]) -> str:
     return "\n\n".join(blocks)
 
 
-def summary_messages(
-    profile: Profile,
-    previous_chronicle: str,
-    old_messages: list[dict],
-) -> list[dict]:
-    transcript = _transcript(old_messages)
-    limit = max(
+def _summary_limit(profile: Profile) -> int:
+    return max(
         1000,
         min(
             profile.input_budget - 2000,
             profile.context - CHRONICLE_MAX_TOKENS - 1000,
         ),
     )
+
+
+def summary_messages(
+    profile: Profile,
+    previous_chronicle: str,
+    old_messages: list[dict],
+) -> list[dict]:
+    transcript = _transcript(old_messages)
+    limit = _summary_limit(profile)
     if estimate_tokens(transcript) > limit:
         transcript = truncate_output(transcript, limit * 3)
     parts: list[str] = []
@@ -225,6 +242,143 @@ def _error_text(error: Exception) -> str:
     return text
 
 
+def _call_chronicle(
+    profile: Profile,
+    previous_chronicle: str,
+    old_messages: list[dict],
+    chat_fn: ChatFn,
+    calls: list[dict],
+) -> str | None:
+    request = summary_messages(profile, previous_chronicle, old_messages)
+    call_at = utc_now()
+    response = None
+    response_usage: dict = {}
+    call_error: str | None = None
+    try:
+        response, response_usage = chat_fn(
+            profile,
+            request,
+            None,
+            max_tokens=CHRONICLE_MAX_TOKENS,
+        )
+    except Exception as error:
+        call_error = _error_text(error)
+    finish_reason = (
+        response_usage.get("finish_reason")
+        if isinstance(response_usage, dict)
+        else None
+    )
+    chronicle: str | None = None
+    if call_error is None:
+        if not isinstance(response, dict):
+            call_error = "модель вернула некорректный ответ хроники"
+        elif finish_reason == "length":
+            call_error = "ответ хроники обрезан лимитом длины (finish_reason=length)"
+        else:
+            chronicle = parse_chronicle(response.get("content"))
+            if chronicle is None:
+                call_error = "не удалось разобрать хронику"
+    calls.append(
+        _call_record(
+            call_at,
+            response_usage if isinstance(response_usage, dict) else {},
+            purpose="chronicle",
+            error=call_error,
+        )
+    )
+    return chronicle
+
+
+def _chunk_tokens(profile: Profile) -> int:
+    return max(500, min(CHRONICLE_CHUNK_TOKENS, _summary_limit(profile) // 2))
+
+
+def _chunk_messages(messages: list[dict], max_tokens: int) -> list[list[dict]]:
+    chunks: list[list[dict]] = []
+    current: list[dict] = []
+    used = 0
+    for message in messages:
+        cost = max(1, estimate_tokens(message))
+        if current and used + cost > max_tokens:
+            chunks.append(current)
+            current = []
+            used = 0
+        current.append(message)
+        used += cost
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def _summarize_messages(
+    profile: Profile,
+    previous_chronicle: str,
+    messages: list[dict],
+    chat_fn: ChatFn,
+    calls: list[dict],
+    depth: int = 0,
+) -> str | None:
+    if len(calls) >= CHRONICLE_MAX_CALLS:
+        return None
+    chronicle = _call_chronicle(
+        profile, previous_chronicle, messages, chat_fn, calls
+    )
+    if chronicle is not None:
+        return chronicle
+    if (
+        len(messages) <= 1
+        or depth >= CHRONICLE_SPLIT_DEPTH
+        or len(calls) >= CHRONICLE_MAX_CALLS
+    ):
+        return None
+    midpoint = len(messages) // 2
+    left = _summarize_messages(
+        profile,
+        previous_chronicle,
+        messages[:midpoint],
+        chat_fn,
+        calls,
+        depth + 1,
+    )
+    if left is None or len(calls) >= CHRONICLE_MAX_CALLS:
+        return None
+    return _summarize_messages(
+        profile,
+        left,
+        messages[midpoint:],
+        chat_fn,
+        calls,
+        depth + 1,
+    )
+
+
+def _summarize_in_chunks(
+    profile: Profile,
+    previous_chronicle: str,
+    old_messages: list[dict],
+    chat_fn: ChatFn,
+    calls: list[dict],
+) -> str | None:
+    chunks = _chunk_messages(old_messages, _chunk_tokens(profile))
+    if len(chunks) <= 1:
+        if len(old_messages) <= 1:
+            return None
+        midpoint = len(old_messages) // 2
+        chunks = [
+            old_messages[:midpoint],
+            old_messages[midpoint:],
+        ]
+    current = previous_chronicle
+    for chunk in chunks:
+        summary = _summarize_messages(
+            profile, current, chunk, chat_fn, calls
+        )
+        if summary is None:
+            return None
+        current = summary
+    return current
+
+
 def compact_history(
     profile: Profile,
     messages: list[dict],
@@ -239,40 +393,29 @@ def compact_history(
     old, recent = split_messages(body, keep_tokens_for(profile))
     if not old:
         return None
-    request = summary_messages(profile, previous_chronicle, old)
-    chronicle: str | None = None
-    call_at = utc_now()
-    call_error: str | None = None
-    try:
-        response, response_usage = chat_fn(
-            profile,
-            request,
-            None,
-            max_tokens=CHRONICLE_MAX_TOKENS,
-        )
-    except Exception as error:
-        response = None
-        response_usage = {}
-        call_error = _error_text(error)
-    call = _call_record(
-        call_at,
-        response_usage,
-        purpose="chronicle",
-        error=call_error,
+    calls: list[dict] = []
+    chronicle = _call_chronicle(
+        profile, previous_chronicle, old, chat_fn, calls
     )
-    if isinstance(response, dict):
-        if not (
-            isinstance(response_usage, dict)
-            and response_usage.get("finish_reason") == "length"
-        ):
-            chronicle = parse_chronicle(response.get("content"))
+    if chronicle is None:
+        chronicle = _summarize_in_chunks(
+            profile, previous_chronicle, old, chat_fn, calls
+        )
     used_fallback = chronicle is None
+    fallback_reason: str | None = None
     if chronicle is None:
         chronicle = fallback_chronicle(previous_chronicle, old)
+        fallback_reason = (
+            calls[-1].get("error") if calls else "вызовы хроники не удались"
+        )
+        if not fallback_reason:
+            fallback_reason = "вызовы хроники не удались"
     return CompactionResult(
         chronicle=chronicle,
         kept_messages=[*system, *recent],
         dropped_messages=old,
         used_fallback=used_fallback,
-        call=call,
+        call=calls[-1] if calls else None,
+        calls=calls,
+        fallback_reason=fallback_reason,
     )

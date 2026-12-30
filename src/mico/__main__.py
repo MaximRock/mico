@@ -484,9 +484,18 @@ def _compact_if_needed(
     context: ToolContext,
     session: Session | None,
     ui: UI,
+    *,
+    actual_prompt_tokens: int | float | None = None,
 ) -> ToolContext:
-    if session is None or not should_compact(profile, messages, schemas):
+    if not should_compact(
+        profile, messages, schemas, actual_prompt_tokens
+    ):
         return context
+    ui.info("Сжимаю историю…")
+    try:
+        ui.err_stream.flush()
+    except (AttributeError, OSError, ValueError):
+        pass
     result = compact_history(
         profile,
         messages,
@@ -495,16 +504,20 @@ def _compact_if_needed(
     )
     if result is None:
         return context
-    covers = session.chronicle_covers + len(result.dropped_messages)
-    if result.call is not None:
+    if session is not None:
+        covers = session.chronicle_covers + len(result.dropped_messages)
+        calls = result.calls or (
+            [result.call] if result.call is not None else []
+        )
+        for call in calls:
+            try:
+                append_llm_call(session, call)
+            except SessionError as error:
+                print(f"Внимание: {error}", file=sys.stderr)
         try:
-            append_llm_call(session, result.call)
+            append_chronicle(session, result.chronicle, covers)
         except SessionError as error:
-            print(f"Внимание: {error}", file=sys.stderr)
-    try:
-        append_chronicle(session, result.chronicle, covers)
-    except SessionError as error:
-        ui.error(f"Внимание: не могу сохранить хронику: {error}")
+            ui.error(f"Внимание: не могу сохранить хронику: {error}")
     messages[:] = result.kept_messages
     new_context = replace(context, chronicle=result.chronicle)
     _refresh_system(messages, new_context)
@@ -525,11 +538,34 @@ def _ask(
     context: ToolContext,
     registry: dict[str, Tool],
     ui: UI,
+    *,
+    session: Session | None = None,
 ) -> AgentResult:
     _refresh_system(messages, context)
 
     def on_event(event: str) -> None:
         ui.tool(event)
+
+    def before_model_call(
+        current_messages: list[dict],
+        available_tools: list[dict] | None,
+        last_usage: dict,
+    ) -> bool:
+        nonlocal context
+        actual = last_usage.get("prompt_tokens")
+        new_context = _compact_if_needed(
+            profile,
+            current_messages,
+            available_tools or [],
+            context,
+            session,
+            ui,
+            actual_prompt_tokens=actual,
+        )
+        compacted = new_context is not context
+        if compacted:
+            context = new_context
+        return compacted
 
     return run_agent(
         profile,
@@ -537,6 +573,7 @@ def _ask(
         schemas,
         lambda name, arguments: run_tool(registry, context, name, arguments),
         on_event=on_event,
+        before_model_call=before_model_call,
     )
 
 
@@ -1032,6 +1069,7 @@ def _run_repl(
     messages: list[dict] = _new_messages(context)
     session: Session | None = None
     last_usage: dict = {}
+    last_context_tokens: int | None = None
     other_mode = "build" if context.mode == "plan" else "plan"
     ui.info(f"Режим: {context.mode}. Переключить: /mode {other_mode}")
 
@@ -1066,6 +1104,7 @@ def _run_repl(
             context = replace(context, chronicle="")
             messages[:] = _new_messages(context)
             last_usage = {}
+            last_context_tokens = None
             try:
                 session = create_session(config.session_dir, workspace, profile)
                 print(f"Новая сессия: {session.id}")
@@ -1083,6 +1122,7 @@ def _run_repl(
                 context = replace(context, chronicle=loaded.chronicle)
                 _refresh_system(messages, context)
                 last_usage = {}
+                last_context_tokens = None
             continue
         if text == "/delete" or text.startswith("/delete "):
             argument = text[len("/delete") :].strip()
@@ -1172,15 +1212,24 @@ def _run_repl(
         session = _ensure_session(session, config, workspace, profile, verbose, ui)
         context.approvals.reset_turn()
         try:
-            context = _compact_if_needed(
-                profile, messages, schemas, context, session, ui
+            new_context = _compact_if_needed(
+                profile,
+                messages,
+                schemas,
+                context,
+                session,
+                ui,
+                actual_prompt_tokens=last_context_tokens,
             )
         except KeyboardInterrupt:
             ui.error("\nСжатие отменено.")
             continue
-        start = len(messages)
+        if new_context is not context:
+            last_context_tokens = None
+        context = new_context
         user_at = utc_now()
-        messages.append({"role": "user", "content": text})
+        user_message = {"role": "user", "content": text}
+        messages.append(user_message)
         if not ui.plain:
             if input_timestamp is None:
                 print(file=ui.stream)
@@ -1188,25 +1237,49 @@ def _run_repl(
                 text,
                 input_timestamp or datetime.datetime.now().strftime("%H:%M:%S"),
             )
+
+        def current_turn_start() -> int:
+            for index, item in enumerate(messages):
+                if item is user_message:
+                    return index
+            return len(messages)
+
         result = None
         try:
-            result = _ask(profile, messages, schemas, context, registry, ui)
+            result = _ask(
+                profile,
+                messages,
+                schemas,
+                context,
+                registry,
+                ui,
+                session=session,
+            )
         except KeyboardInterrupt:
-            del messages[start:]
+            del messages[current_turn_start() :]
             ui.error("\nХод прерван и не сохранён; предыдущая история сохранена.")
         except (AgentError, LLMError) as error:
             ui.error(f"Ошибка: {error}")
         finally:
+            if (
+                session is not None
+                and session.chronicle
+                and session.chronicle != context.chronicle
+            ):
+                context = replace(context, chronicle=session.chronicle)
+                last_context_tokens = None
+            turn_start_index = current_turn_start()
             _persist(
                 session,
                 messages,
-                start,
-                at_by_index={start: user_at},
+                turn_start_index,
+                at_by_index={turn_start_index: user_at},
             )
         if result is None:
             continue
         _persist_llm_calls(session, result.calls)
         last_usage = result.usage
+        last_context_tokens = result.last_prompt_tokens
         timestamp = datetime.datetime.now().strftime("%H:%M:%S")
         if not ui.plain:
             print(file=ui.stream)

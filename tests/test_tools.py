@@ -224,6 +224,9 @@ class TestTools(unittest.TestCase):
         self.assertNotIn("сразу вызывай инструмент", plan_prompt)
         self.assertIn("режиме build", build_prompt)
         self.assertIn("сразу вызывай инструмент", build_prompt)
+        self.assertIn("Markdown-статусы и планы", build_prompt)
+        self.assertIn("read_file и write_file", build_prompt)
+        self.assertIn("assert", build_prompt)
 
     def test_system_prompt_describes_web(self):
         build_prompt = system_prompt(self.root, "build")

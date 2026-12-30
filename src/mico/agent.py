@@ -19,10 +19,14 @@ from .session import utc_now
 
 ChatFn = Callable[..., tuple[dict, dict]]
 ToolRunner = Callable[[str, dict], str]
+BeforeModelCall = Callable[[list[dict], list[dict] | None, dict], bool | None]
 
 MAX_TOOL_CALLS = 12
 MAX_INVALID_JSON = 3
 MUTATING_TOOLS = {"write_file", "bash"}
+PROGRESS_TOOLS = {"write_file", "write_plan"}
+PROGRESS_RECENT_STEPS = 3
+MAX_STEPS_MULTIPLIER = 2
 FINAL_INSTRUCTION = (
     "Лимит шагов или вызовов инструментов исчерпан. "
     "Инструменты больше недоступны. "
@@ -53,6 +57,8 @@ class AgentResult:
     reason: str
     truncated: bool = False
     calls: list[dict] = field(default_factory=list)
+    last_prompt_tokens: int | None = None
+    last_completion_tokens: int | None = None
 
 
 def _add_usage(total: dict, usage: dict) -> None:
@@ -161,6 +167,7 @@ def _check_budget(
     messages: list[dict],
     tools: list[dict] | None,
     extra: dict | None = None,
+    actual_prompt_tokens: int | float | None = None,
 ) -> list[dict]:
     budget = profile.input_budget
     if extra is not None:
@@ -168,13 +175,30 @@ def _check_budget(
     prepared = trim(messages, tools, max(1, budget))
     if extra is not None:
         prepared = [*prepared, extra]
-    estimated = estimate_messages(prepared, tools)
+    estimated = estimate_messages(prepared, tools, actual_prompt_tokens)
     if estimated > profile.input_budget:
         raise ContextError(
             f"Запрос слишком длинный: ~{estimated} токенов при бюджете "
             f"{profile.input_budget}. Нужно укоротить историю или сам запрос."
         )
     return prepared
+
+
+def _remember_usage(target: dict, usage: dict) -> None:
+    if not isinstance(usage, dict):
+        return
+    for key in ("prompt_tokens", "completion_tokens"):
+        value = usage.get(key)
+        if (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and value >= 0
+        ):
+            target[key] = int(value)
+
+
+def _tool_progress(name: str, result: str) -> bool:
+    return name in PROGRESS_TOOLS
 
 
 def run_agent(
@@ -187,15 +211,21 @@ def run_agent(
     max_steps: int | None = None,
     max_tool_calls: int = MAX_TOOL_CALLS,
     on_event: Callable[[str], None] | None = None,
+    before_model_call: BeforeModelCall | None = None,
 ) -> AgentResult:
     if tools and run_tool is None:
         raise AgentError("Инструменты переданы, но исполнитель не задан.")
     steps_limit = profile.max_steps if max_steps is None else max_steps
+    hard_limit = max(steps_limit, steps_limit * MAX_STEPS_MULTIPLIER)
+    limit = steps_limit
+    window_start = 0
+    last_progress_step: int | None = None
     steps = 0
     tool_calls = 0
     invalid_json = 0
     repeats: dict[str, int] = {}
     usage: dict = {}
+    last_usage: dict = {}
     call_log: list[dict] = []
     forced_reason: str | None = None
     empty_retries = 0
@@ -209,11 +239,47 @@ def run_agent(
         )
         call_log.append(_call_record(at, response_usage))
         _add_usage(usage, response_usage)
+        _remember_usage(last_usage, response_usage)
         return response_message, response_usage
 
-    while steps < steps_limit:
+    def prepare(
+        available_tools: list[dict] | None,
+        extra: dict | None = None,
+    ) -> list[dict]:
+        nonlocal last_usage
+        if before_model_call is not None:
+            compacted = before_model_call(
+                messages, available_tools, dict(last_usage)
+            )
+            if compacted:
+                last_usage = {}
+        return _check_budget(
+            profile,
+            messages,
+            available_tools,
+            extra=extra,
+            actual_prompt_tokens=last_usage.get("prompt_tokens"),
+        )
+
+    def result_for(
+        text: str, reason: str, truncated: bool
+    ) -> AgentResult:
+        return AgentResult(
+            messages,
+            text,
+            steps,
+            tool_calls,
+            usage,
+            reason,
+            truncated,
+            call_log,
+            last_usage.get("prompt_tokens"),
+            last_usage.get("completion_tokens"),
+        )
+
+    while steps < limit:
         steps += 1
-        prepared = _check_budget(profile, messages, tools)
+        prepared = prepare(tools)
         message, response_usage = ask_model(prepared, tools)
         while True:
             calls = message.get("tool_calls")
@@ -236,20 +302,11 @@ def run_agent(
                     )
                 empty_retries += 1
                 retry = {"role": "user", "content": RETRY_INSTRUCTION}
-                prepared = _check_budget(profile, messages, tools, extra=retry)
+                prepared = prepare(tools, extra=retry)
                 message, response_usage = ask_model(prepared, tools)
                 continue
             messages.append(message)
-            return AgentResult(
-                messages,
-                text,
-                steps,
-                tool_calls,
-                usage,
-                "final",
-                truncated,
-                call_log,
-            )
+            return result_for(text, "final", truncated)
         messages.append(message)
         if tools is None or run_tool is None:
             raise AgentError("Модель запросила инструмент, но инструменты не подключены.")
@@ -304,12 +361,29 @@ def run_agent(
             )
             if name in MUTATING_TOOLS:
                 repeats.clear()
+            if _tool_progress(name, result):
+                last_progress_step = steps
         if forced_reason:
+            break
+        if steps >= limit:
+            recent_progress = (
+                last_progress_step is not None
+                and last_progress_step > window_start
+                and last_progress_step >= steps - PROGRESS_RECENT_STEPS + 1
+            )
+            if recent_progress and limit < hard_limit:
+                window_start = limit
+                limit = min(hard_limit, limit + steps_limit)
+                continue
+            if recent_progress and limit >= hard_limit:
+                forced_reason = "max_steps_ceiling"
+            else:
+                forced_reason = "max_steps"
             break
 
     forced_reason = forced_reason or "max_steps"
     final_message = {"role": "user", "content": FINAL_INSTRUCTION}
-    prepared = _check_budget(profile, messages, None, extra=final_message)
+    prepared = prepare(None, extra=final_message)
     message, response_usage = ask_model(prepared, None)
     content = message.get("content")
     text = content if isinstance(content, str) else ""
@@ -319,7 +393,7 @@ def run_agent(
             "role": "user",
             "content": f"{FINAL_INSTRUCTION}\n{RETRY_INSTRUCTION}",
         }
-        prepared = _check_budget(profile, messages, None, extra=final_retry)
+        prepared = prepare(None, extra=final_retry)
         message, response_usage = ask_model(prepared, None)
         content = message.get("content")
         text = content if isinstance(content, str) else ""
@@ -331,13 +405,4 @@ def run_agent(
                 "Попробуй повторить запрос или сократить его."
             )
     messages.append(message)
-    return AgentResult(
-        messages,
-        text,
-        steps,
-        tool_calls,
-        usage,
-        forced_reason,
-        truncated,
-        call_log,
-    )
+    return result_for(text, forced_reason, truncated)
